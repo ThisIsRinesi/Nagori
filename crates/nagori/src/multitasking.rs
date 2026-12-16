@@ -3,7 +3,7 @@ use crate::{
     activity::Coverage,
     config::Config,
     identity,
-    storage::{FocusedIntervalMetadata, Storage},
+    storage::{FocusedIntervalMetadata, IntervalKind, Storage, TimelineInterval},
 };
 use anyhow::Result;
 use chrono::{Datelike, Local, TimeZone, Timelike};
@@ -335,6 +335,17 @@ impl Storage {
 
     /// The bar only needs a duration: omit domain attribution and calendar rollups.
     pub fn multitasked_seconds_between(&self, start: i64, end: i64) -> Result<i64> {
+        self.multitasked_seconds_with_timeline(start, end, None)
+    }
+
+    /// The optional timeline must be bounded and ordered by timeline_between
+    /// for this exact interval in the same snapshot.
+    pub(crate) fn multitasked_seconds_with_timeline(
+        &self,
+        start: i64,
+        end: i64,
+        timeline: Option<&[TimelineInterval]>,
+    ) -> Result<i64> {
         let mut stmt = self.conn.prepare(
             "SELECT app_class,MAX(started_at,?1),MIN(COALESCE(ended_at,?2),last_confirmed_at+ttl,?2)
              FROM media_intervals WHERE source='system' AND lower(trim(app_class))!='unknown' AND started_at<?2
@@ -363,36 +374,49 @@ impl Storage {
             .map(|(_, _, b)| *b)
             .max()
             .unwrap();
-        // Only fetch focus that can overlap audio, preserving the full query's
-        // ordering and bounds for equal-start/overlapping legacy intervals.
-        let mut stmt = self.conn.prepare(
-            "SELECT app_class,MAX(started_at,?1) AS a,MIN(COALESCE(ended_at,?2),?2) AS b
+        let focus = if let Some(intervals) = timeline {
+            intervals
+                .iter()
+                .filter(|i| {
+                    i.kind == IntervalKind::Focused
+                        && i.started_at < audio_end
+                        && i.ended_at > audio_start
+                })
+                .map(|i| (i.app_class.clone(), i.started_at, i.ended_at))
+                .collect()
+        } else {
+            // Only fetch focus that can overlap audio, preserving the full query's
+            // ordering and bounds for equal-start/overlapping legacy intervals.
+            let mut stmt = self.conn.prepare(
+                "SELECT app_class,MAX(started_at,?1) AS a,MIN(COALESCE(ended_at,?2),?2) AS b
              FROM report_intervals WHERE kind='focused' AND started_at<?4
              AND COALESCE(ended_at,?2)>?3 ORDER BY a,b,id",
-        )?;
-        let focus = stmt
-            .query_map(params![start, end, audio_start, audio_end], |r| {
+            )?;
+            stmt.query_map(params![start, end, audio_start, audio_end], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
                 ))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        // Intern identities once, so each event only adjusts integer counters.
-        let mut apps = BTreeMap::new();
-        let mut intern = |name: String| {
-            let next = apps.len();
-            *apps.entry(name.to_ascii_lowercase()).or_insert(next)
+            .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let focus_apps: Vec<_> = focus
-            .iter()
-            .map(|f| intern(identity::canonical_app_class(&f.0)))
-            .collect();
-        let audio_apps: Vec<_> = audio
-            .iter()
-            .map(|(app, _, _)| intern(identity::canonical_app_class(app)))
-            .collect();
+        // Normalize each distinct class once, including differently cased aliases.
+        let mut apps = BTreeMap::new();
+        let mut raw_ids = std::collections::HashMap::new();
+        let mut intern = |name: &str| {
+            if let Some(&id) = raw_ids.get(name) {
+                return id;
+            }
+            let next = apps.len();
+            let id = *apps
+                .entry(identity::canonical_app_class(name).to_ascii_lowercase())
+                .or_insert(next);
+            raw_ids.insert(name.to_owned(), id);
+            id
+        };
+        let focus_apps: Vec<_> = focus.iter().map(|f| intern(&f.0)).collect();
+        let audio_apps: Vec<_> = audio.iter().map(|(app, _, _)| intern(app)).collect();
         let mut events = Vec::with_capacity((focus.len() + audio.len()) * 2);
         for (i, f) in focus.iter().enumerate() {
             if f.2 > f.1 {
@@ -686,6 +710,19 @@ mod tests {
             (8900, 10000),
         ] {
             let full = storage.multitasking_between(start, end, &config).unwrap();
+            let timeline = storage.timeline_between(start, end).unwrap();
+            assert_eq!(
+                storage
+                    .multitasked_seconds_with_timeline(start, end, Some(&timeline))
+                    .unwrap(),
+                full.total_seconds
+            );
+            assert_eq!(
+                storage
+                    .observation_windows_with_timeline(start, end, Some(&timeline))
+                    .unwrap(),
+                storage.observation_windows(start, end).unwrap()
+            );
             assert_eq!(
                 storage.multitasked_seconds_between(start, end).unwrap(),
                 full.total_seconds,

@@ -2,6 +2,11 @@
 members = ["crates/nagori"]
 resolver = "2"
 
+# Keep local checks from accumulating large debug and incremental artifacts.
+[profile.dev]
+debug = 1
+incremental = false
+
 [profile.release]
 codegen-units = 1
 lto = "thin"

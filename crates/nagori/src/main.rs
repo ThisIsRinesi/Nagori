@@ -17,6 +17,76 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if let Commands::Narration { action } = &cli.command {
+        let path = cli
+            .config
+            .clone()
+            .unwrap_or_else(nagori::config::existing_config_path);
+        let response = nagori::narration::execute(action, &path);
+        let ok = response["ok"] == true;
+        cli::print_json(&response)?;
+        if !ok {
+            std::process::exit(1)
+        }
+        return Ok(());
+    }
+    if let Commands::Discovery(command) = &cli.command {
+        let response = nagori::discovery_cli::execute(command);
+        let failed = matches!(response, nagori::discovery_cli::Response::Error { .. });
+        if let nagori::discovery_cli::Response::Error { error, .. } = &response
+            && !cli.json
+        {
+            eprintln!("{}: {}", error.code, error.message);
+        }
+        cli::print_json(&response)?;
+        if failed {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if let Commands::Settings { action } = &cli.command {
+        let path = cli
+            .config
+            .clone()
+            .unwrap_or_else(nagori::config::existing_config_path);
+        let result = match action {
+            cli::SettingsAction::Read => nagori::settings::read(&path),
+            cli::SettingsAction::Update => nagori::settings::update_stdin(&path),
+        };
+        match result {
+            Ok(value) => cli::print_json(&value)?,
+            Err(error) => {
+                cli::print_json(&serde_json::json!({"ok": false, "error": error.to_string()}))?;
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    if let Commands::Explore { command } = &cli.command {
+        let response =
+            nagori::explore::execute(command, cli.config.as_deref(), cli.database.as_deref());
+        let failed = response.is_err();
+        cli::print_json(&response)?;
+        if failed {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if let Commands::Flow {
+        from,
+        through,
+        zen_sites,
+    } = &cli.command
+    {
+        let path = cli
+            .config
+            .unwrap_or_else(nagori::config::existing_config_path);
+        let config = Config::load(Some(&path))?;
+        let storage = Storage::open_read_only(cli.database.as_deref(), &config)?;
+        return cli::print_json(&nagori::flow::report_with_sites(
+            &storage, &config, *from, *through, *zen_sites,
+        )?);
+    }
     let config = Config::load(cli.config.as_deref())?;
 
     if let Commands::Doctor = &cli.command {
@@ -24,7 +94,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if let Commands::NativeHost = &cli.command {
-        native_host::run(&config, cli.database.as_deref())?;
+        native_host::run(cli.database.as_deref(), cli.config.as_deref())?;
         return Ok(());
     }
     config.log_warnings();
@@ -51,6 +121,11 @@ async fn main() -> Result<()> {
     let mut steam = SteamResolver::default();
 
     match cli.command {
+        Commands::Narration { .. } => unreachable!("narration dispatched before storage"),
+        Commands::Discovery(_) => unreachable!("discovery dispatched before activity storage"),
+        Commands::Flow { .. } | Commands::Explore { .. } => {
+            unreachable!("exploration dispatched before ordinary reports")
+        }
         Commands::TrackingStatus => {
             cli::print_json(&storage.tracking_status(&config, nagori::clock::unix_now())?)?;
         }
@@ -187,6 +262,7 @@ async fn main() -> Result<()> {
             let repair = storage.repair_titles(&mut steam, &config, dry_run)?;
             cli::print_title_repair(&repair, cli.json)?;
         }
+        Commands::Settings { .. } => unreachable!("settings handled before storage opens"),
         Commands::Doctor => unreachable!("doctor is handled before storage opens"),
         Commands::NativeHost => unreachable!("native-host is handled before storage opens"),
     }

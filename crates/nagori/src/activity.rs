@@ -34,8 +34,43 @@ pub struct ActivityDay {
     pub focused_seconds: i64,
     pub observed_seconds: i64,
 }
+
+/// Exclusive foreground composition: attributed websites replace browser time.
+#[derive(Debug, Clone, Serialize)]
+pub struct DailyActivity {
+    pub date: String,
+    pub kind: String,
+    pub key: String,
+    pub label: String,
+    pub focused_seconds: i64,
+}
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ChapterActivity {
+    pub kind: String,
+    pub key: String,
+    pub label: String,
+    pub focused_seconds: i64,
+}
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ActivityChapter {
+    pub date: String,
+    pub activities: Vec<ChapterActivity>,
+}
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct ActivityAnalytics {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub timeline: Vec<ActivitySpan>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub daily_activity: Vec<DailyActivity>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub monthly_activity: Vec<DailyActivity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day_comparison: Option<crate::exploration::DayComparison>,
+    pub today_outlook: Vec<crate::insights::Prediction>,
+    pub current_activity: Option<crate::interpretation::CurrentActivity>,
+    pub episodes: Vec<crate::exploration::Episode>,
+    pub hour_profile: Vec<crate::exploration::HourProfile>,
+    pub day_profile: Vec<crate::exploration::DayProfile>,
     pub baseline_start: String,
     pub baseline_end: String,
     pub eligible_days: usize,
@@ -43,10 +78,19 @@ pub struct ActivityAnalytics {
     pub insights: Vec<Insight>,
     pub predictions: Vec<crate::insights::Prediction>,
     pub daily: Vec<ActivityDay>,
+    pub chapters: Vec<ActivityChapter>,
     pub heatmap: Vec<FocusHeatCell>,
     pub browser_domains_enabled: bool,
     pub unattributed_browser_seconds: i64,
 }
+#[derive(Debug, Clone, Serialize)]
+pub struct ActivitySpan {
+    pub start: i64,
+    pub end: i64,
+    pub app_class: String,
+    pub label: String,
+}
+
 #[derive(Clone)]
 pub(crate) struct Slice {
     pub start: i64,
@@ -159,6 +203,17 @@ impl AnalysisContext {
         let scan_start = start
             .min(midnight(baseline_end - Duration::weeks(8))?)
             .saturating_sub(300);
+        Self::load_bounded(storage, config, steam, scan_start, end)
+    }
+
+    /// Load only the requested telemetry; exploration does not need a routine baseline.
+    pub(crate) fn load_bounded(
+        storage: &Storage,
+        config: &Config,
+        steam: &mut SteamResolver,
+        scan_start: i64,
+        end: i64,
+    ) -> Result<Self> {
         let metadata = storage.focused_interval_metadata_between(scan_start, end)?;
         let focus = metadata
             .iter()
@@ -289,6 +344,52 @@ pub(crate) fn analyze_context(
         .map(|i| (i.ended_at.min(end) - i.started_at.max(start)).max(0))
         .sum();
     let mut output = ActivityAnalytics {
+        timeline: if end.saturating_sub(start) <= 26 * 3600 {
+            let intervals: Vec<_> = if let Some(("domain", key)) = selector {
+                context
+                    .domains
+                    .iter()
+                    .filter(|(_, i)| i.app_class == key)
+                    .map(|(_, i)| i)
+                    .collect()
+            } else {
+                context
+                    .focus
+                    .iter()
+                    .filter(|i| selector.is_none_or(|(_, key)| i.app_class == key))
+                    .collect()
+            };
+            intervals
+                .into_iter()
+                .filter_map(|i| {
+                    let a = i.started_at.max(start);
+                    let b = i.ended_at.min(end);
+                    (b > a).then(|| ActivitySpan {
+                        start: a,
+                        end: b,
+                        app_class: i.app_class.clone(),
+                        label: config
+                            .app_label(&i.app_class, || identity::display_name(&i.app_class)),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+        // Day/week/month curves need per-activity daily composition. Allow
+        // a full 31-day month plus DST slack; keep year/lifetime payloads bounded.
+        daily_activity: if end.saturating_sub(start) <= 32 * 86_400 {
+            activity_composition(context, config, start, end, selector, false)
+        } else {
+            Vec::new()
+        },
+        monthly_activity: if end.saturating_sub(start) > 8 * 86_400
+            && end.saturating_sub(start) <= 370 * 86_400
+        {
+            activity_composition(context, config, start, end, selector, true)
+        } else {
+            Vec::new()
+        },
         baseline_start: baseline_start.to_string(),
         baseline_end: (baseline_end - Duration::days(1)).to_string(),
         browser_domains_enabled: config.privacy.browser_domains,
@@ -311,6 +412,7 @@ pub(crate) fn analyze_context(
     }
     let mut daily = BTreeMap::<String, i64>::new();
     let mut heat = BTreeMap::<(u32, u32), i64>::new();
+    let mut chapters = BTreeMap::<String, BTreeMap<(String, String, String), i64>>::new();
     for ((kind, key), mut intervals) in grouped {
         intervals.sort_by_key(|i| i.start);
         let label = if kind == "app" {
@@ -333,6 +435,13 @@ pub(crate) fn analyze_context(
                 seconds += b - a;
                 slots(a, b, |date, w, h, amount| {
                     days.insert(date.clone());
+                    if selector.is_some() || kind == "app" {
+                        *chapters
+                            .entry(format!("{}-01", &date[..7]))
+                            .or_default()
+                            .entry((kind.to_string(), key.clone(), label.clone()))
+                            .or_default() += amount;
+                    }
                     if charts && (selector.is_some() || kind == "app") {
                         *daily.entry(date).or_default() += amount;
                         *heat.entry((w, h)).or_default() += amount;
@@ -353,10 +462,13 @@ pub(crate) fn analyze_context(
                 median_visit_seconds: analytics::median(&durations),
             });
         }
+        if kind == "app" && crate::browser::is_browser_class(&key) {
+            continue;
+        }
         output.insights.extend(crate::routines::detect(
             &grid, kind, &key, &label, &intervals, &visits,
         ));
-        if baseline_end == Local::now().date_naive() {
+        if baseline_end == crate::clock::local_now().date_naive() {
             let cutoff = midnight(baseline_end)?;
             let prediction_visits = visits
                 .iter()
@@ -368,21 +480,88 @@ pub(crate) fn analyze_context(
                     ..*visit
                 })
                 .collect::<Vec<_>>();
-            output.predictions.extend(crate::routines::predict(
+            let (outlook, predictions) = crate::routines::outlook_and_predictions(
                 &grid,
                 kind,
                 &key,
                 &label,
                 &prediction_visits,
                 end,
-            ));
+            );
+            output.today_outlook.extend(outlook);
+            output.predictions.extend(predictions);
         }
     }
+    if baseline_end == crate::clock::local_now().date_naive() {
+        let interpreted = crate::interpretation::analyze(context, config, &grid, end)?;
+        output.predictions.extend(interpreted.predictions);
+        output.today_outlook.extend(interpreted.outlook);
+        output.current_activity = interpreted.current;
+    }
+    output.today_outlook.retain(|item| {
+        context.observation.covered(end - 120, end) >= 90
+            && context.pauses.covered(end - 120, end) == 0
+            && (item.supporting.activity_kind.as_deref() != Some("domain")
+                || context.domain_observation.covered(end - 120, end) >= 90)
+    });
+    output.today_outlook.sort_by(|a, b| {
+        a.expected_start
+            .cmp(&b.expected_start)
+            .then(a.id.cmp(&b.id))
+    });
+    output.chapters = chapters
+        .into_iter()
+        .map(|(date, entries)| {
+            let mut activities: Vec<_> = entries
+                .into_iter()
+                .map(|((kind, key, label), focused_seconds)| ChapterActivity {
+                    kind,
+                    key,
+                    label,
+                    focused_seconds,
+                })
+                .collect();
+            activities.sort_by(|a, b| {
+                b.focused_seconds
+                    .cmp(&a.focused_seconds)
+                    .then(a.key.cmp(&b.key))
+            });
+            ActivityChapter { date, activities }
+        })
+        .collect();
     output.activities.sort_by(|a, b| {
         b.focused_seconds
             .cmp(&a.focused_seconds)
             .then(a.key.cmp(&b.key))
     });
+    if selector.is_none()
+        && let Some(site) = output
+            .activities
+            .iter()
+            .find(|a| a.kind == "domain" && a.focused_seconds >= 600)
+    {
+        let known_seconds: i64 = output
+            .activities
+            .iter()
+            .filter(|a| a.kind == "domain")
+            .map(|a| a.focused_seconds)
+            .sum();
+        output.insights.push(Insight {
+            kind: InsightKind::TopApp,
+            category: InsightCategory::Apps,
+            tone: InsightTone::Info,
+            title: "Most-used website".into(),
+            value: site.label.clone(),
+            explanation: format!("{} accounted for {} of the {} recorded website time in this period.", site.label, analytics::format_duration(site.focused_seconds), analytics::format_duration(known_seconds)),
+            confidence: InsightConfidence::Medium,
+            evidence: InsightEvidence { data_points: site.days_used, minimum_data_points: 1, observed_focus_seconds: site.focused_seconds, observed_open_seconds: 0 },
+            supporting: InsightSupport {
+                activity_kind: Some("domain".into()), activity_key: Some(site.key.clone()), app_label: Some(site.label.clone()), focused_seconds: Some(site.focused_seconds), share: Some(site.focused_seconds as f64 / known_seconds as f64),
+                method: Some("Ranks recorded foreground website time in the selected period. This share is of known website time; uncaptured browser time is not attributed to any website. Requires at least ten recorded minutes in the leading website.".into()),
+                ..Default::default()
+            },
+        });
+    }
     crate::routines::rank(&mut output.insights);
     output.predictions.retain(|item| {
         item.supporting.activity_kind.as_deref() != Some("domain")
@@ -479,10 +658,117 @@ pub(crate) fn analyze_context(
         0..0,
         crate::context_insights::history(context, config, baseline_end, selector)?,
     );
+    output.insights.retain(crate::insights::meaningful_subject);
+    output.day_comparison = crate::exploration::day_comparison(context, start, end, selector)?;
+    output.episodes = crate::exploration::episodes(context, config, start, end, selector);
+    (output.hour_profile, output.day_profile) =
+        crate::exploration::profiles(context, start, end, selector)?;
+    crate::insights::rank_findings(&mut output.insights);
     for insight in &mut output.insights {
         crate::routines::humanize(insight);
     }
     Ok(output)
+}
+
+pub(crate) fn activity_composition(
+    context: &AnalysisContext,
+    config: &Config,
+    start: i64,
+    end: i64,
+    selector: Option<(&str, &str)>,
+    monthly: bool,
+) -> Vec<DailyActivity> {
+    composition(context, config, start, end, selector, (monthly, true))
+}
+
+pub(crate) fn canonical_composition(
+    context: &AnalysisContext,
+    config: &Config,
+    start: i64,
+    end: i64,
+) -> Vec<DailyActivity> {
+    composition(context, config, start, end, None, (false, false))
+}
+
+fn composition(
+    context: &AnalysisContext,
+    config: &Config,
+    start: i64,
+    end: i64,
+    selector: Option<(&str, &str)>,
+    mode: (bool, bool),
+) -> Vec<DailyActivity> {
+    let (monthly, replace_domains) = mode;
+    let mut totals = BTreeMap::<(String, String, String), i64>::new();
+    let mut attributed = BTreeMap::<String, Vec<(i64, i64)>>::new();
+    let mut add = |kind: &str, key: &str, a: i64, b: i64| {
+        let a = a.max(start);
+        let b = b.min(end);
+        if b > a {
+            slots(a, b, |date, _, _, seconds| {
+                let date = if monthly {
+                    format!("{}-01", &date[..7])
+                } else {
+                    date
+                };
+                *totals
+                    .entry((date, kind.to_string(), key.to_string()))
+                    .or_default() += seconds;
+            });
+        }
+    };
+    for (app, interval) in context.domains.iter().filter(|_| replace_domains) {
+        attributed
+            .entry(app.clone())
+            .or_default()
+            .push((interval.started_at, interval.ended_at));
+        if selector.is_none_or(|(kind, key)| kind == "domain" && key == interval.app_class) {
+            add(
+                "domain",
+                &interval.app_class,
+                interval.started_at,
+                interval.ended_at,
+            );
+        }
+    }
+    let attributed: BTreeMap<_, _> = attributed
+        .into_iter()
+        .map(|(app, spans)| (app, crate::storage::merge_windows(spans)))
+        .collect();
+    for interval in &context.focus {
+        if !selector.is_none_or(|(kind, key)| kind == "app" && key == interval.app_class) {
+            continue;
+        }
+        let a = interval.started_at.max(start);
+        let b = interval.ended_at.min(end);
+        if b <= a {
+            continue;
+        }
+        if selector.is_none()
+            && let Some(gaps) = attributed.get(&interval.app_class)
+        {
+            let first = gaps.partition_point(|&(_, end)| end <= a);
+            for (from, to) in subtract_windows(&[(a, b)], &gaps[first..]) {
+                add("app", &interval.app_class, from, to);
+            }
+        } else {
+            add("app", &interval.app_class, a, b);
+        }
+    }
+    totals
+        .into_iter()
+        .map(|((date, kind, key), focused_seconds)| DailyActivity {
+            date,
+            label: if kind == "app" {
+                config.app_label(&key, || identity::display_name(&key))
+            } else {
+                key.clone()
+            },
+            kind,
+            key,
+            focused_seconds,
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -494,7 +780,7 @@ pub(crate) struct Visit {
     pub first: usize,
     pub last: usize,
 }
-fn visits(
+pub(crate) fn visits(
     intervals: &[Slice],
     observation: &Coverage,
     pauses: &Coverage,
@@ -668,6 +954,110 @@ mod tests {
         storage.close_interval(id, b).unwrap();
     }
     #[test]
+    fn chart_composition_replaces_browser_time_and_reconciles_calendar_buckets() {
+        let (_dir, mut storage) = fixture();
+        let date = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+        let a = midnight(date).unwrap();
+        let run = storage.start_daemon_run(a - 60).unwrap();
+        focus(&storage, "zen", a - 60, a + 60);
+        focus(&storage, "editor", a + 60, a + 120);
+        focus(&storage, "firefox", a + 120, a + 180);
+        storage
+            .record_browser_domain("zen", "zen", "example.com", a - 30)
+            .unwrap();
+        storage
+            .record_browser_state("zen", "zen", None, a + 30)
+            .unwrap();
+        storage
+            .record_browser_domain("firefox", "firefox", "example.com", a + 130)
+            .unwrap();
+        storage
+            .record_browser_state("firefox", "firefox", None, a + 170)
+            .unwrap();
+        storage.finish_daemon_run(run.run_id, a + 180).unwrap();
+        let config = Config::default();
+        let context = AnalysisContext::load(
+            &storage,
+            &config,
+            &mut SteamResolver::default(),
+            a - 60,
+            a + 180,
+            date,
+        )
+        .unwrap();
+        let daily = activity_composition(&context, &config, a - 60, a + 180, None, false);
+        assert_eq!(daily.iter().map(|r| r.focused_seconds).sum::<i64>(), 240);
+        assert_eq!(
+            daily
+                .iter()
+                .filter(|r| r.kind == "domain")
+                .map(|r| r.focused_seconds)
+                .sum::<i64>(),
+            100
+        );
+        assert_eq!(
+            daily
+                .iter()
+                .filter(|r| r.date == "2026-08-31")
+                .map(|r| r.focused_seconds)
+                .sum::<i64>(),
+            60
+        );
+        let monthly = activity_composition(&context, &config, a - 60, a + 180, None, true);
+        assert_eq!(
+            monthly
+                .iter()
+                .filter(|r| r.date == "2026-08-01")
+                .map(|r| r.focused_seconds)
+                .sum::<i64>(),
+            60
+        );
+        assert_eq!(
+            monthly
+                .iter()
+                .filter(|r| r.date == "2026-09-01")
+                .map(|r| r.focused_seconds)
+                .sum::<i64>(),
+            180
+        );
+        let selected = activity_composition(
+            &context,
+            &config,
+            a - 60,
+            a + 180,
+            Some(("app", "zen")),
+            false,
+        );
+        assert_eq!(
+            selected.iter().map(|r| r.focused_seconds).sum::<i64>(),
+            120,
+            "selected browser includes its website time"
+        );
+        let domain = activity_composition(
+            &context,
+            &config,
+            a - 60,
+            a + 180,
+            Some(("domain", "example.com")),
+            false,
+        );
+        assert_eq!(domain.iter().map(|r| r.focused_seconds).sum::<i64>(), 100);
+        let mut private = config;
+        private.privacy.browser_domains = false;
+        let context = AnalysisContext::load(
+            &storage,
+            &private,
+            &mut SteamResolver::default(),
+            a - 60,
+            a + 180,
+            date,
+        )
+        .unwrap();
+        let rows = activity_composition(&context, &private, a - 60, a + 180, None, false);
+        assert!(rows.iter().all(|r| r.kind == "app"));
+        assert_eq!(rows.iter().map(|r| r.focused_seconds).sum::<i64>(), 240);
+    }
+    #[test]
     fn website_patterns_exclude_hours_without_domain_capture() {
         let (_dir, mut storage) = fixture();
         let end = NaiveDate::from_ymd_opt(2026, 8, 31).unwrap();
@@ -700,6 +1090,30 @@ mod tests {
         let routine = &result.insights[0];
         assert_eq!(routine.supporting.occurrence_count, Some(3));
         assert_eq!(routine.supporting.eligible_count, Some(3));
+        let dashboard = analyze(
+            &storage,
+            &Config::default(),
+            &mut SteamResolver::default(),
+            midnight(end).unwrap(),
+            midnight(end + Duration::days(1)).unwrap(),
+            end,
+            None,
+        )
+        .unwrap();
+        assert!(
+            dashboard
+                .insights
+                .iter()
+                .any(|i| i.supporting.activity_kind.as_deref() == Some("domain")
+                    && i.supporting.activity_key.as_deref() == Some("example.com"))
+        );
+        assert!(
+            !dashboard
+                .insights
+                .iter()
+                .any(|i| i.supporting.activity_kind.as_deref() == Some("app")
+                    && i.supporting.activity_key.as_deref() == Some("zen"))
+        );
     }
 
     #[test]
@@ -981,5 +1395,55 @@ mod tests {
         .unwrap();
         assert!(report.total_elapsed_seconds >= 3600 && report.total_elapsed_seconds < 3610);
         assert_eq!(report.total_observed_seconds, 1800);
+    }
+    #[test]
+    fn lifetime_portrait_retains_old_days_and_monthly_app_changes() {
+        let (_dir, storage) = fixture();
+        let today = crate::clock::local_now().date_naive();
+        let old_date = today - Duration::days(400);
+        let recent_date = today - Duration::days(1);
+        let old = midnight(old_date).unwrap() + 3600;
+        let recent = midnight(recent_date).unwrap() + 3600;
+        focus(&storage, "editor", old, old + 1800);
+        focus(&storage, "music", recent, recent + 3600);
+        let report = crate::cli::summary_report(
+            &storage,
+            &mut SteamResolver::default(),
+            &Config::default(),
+            crate::report::Lens::Life,
+            0,
+            90,
+        )
+        .unwrap();
+        assert_eq!(report.daily.first().unwrap().date, old_date.to_string());
+        assert_eq!(report.daily.len(), 401);
+        assert_eq!(
+            report.daily.iter().map(|d| d.focused_seconds).sum::<i64>(),
+            5400
+        );
+        let chapters = &report.activity_analytics.chapters;
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].activities[0].key, "editor");
+        assert_eq!(chapters[1].activities[0].key, "music");
+        assert_eq!(
+            chapters
+                .iter()
+                .flat_map(|c| &c.activities)
+                .map(|a| a.focused_seconds)
+                .sum::<i64>(),
+            5400
+        );
+        let selected = crate::report::activity_detail(
+            &storage,
+            &mut SteamResolver::default(),
+            &Config::default(),
+            crate::report::Lens::Life,
+            0,
+            "app",
+            "editor",
+        )
+        .unwrap();
+        assert_eq!(selected.chapters.len(), 1);
+        assert_eq!(selected.chapters[0].activities[0].focused_seconds, 1800);
     }
 }

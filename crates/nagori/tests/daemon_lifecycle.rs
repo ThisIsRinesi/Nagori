@@ -31,7 +31,8 @@ root = Path(os.environ['NAGORI_TEST_ROOT'])
 if (root / 'stall').exists(): time.sleep(30)
 if (root / 'fail').exists(): sys.exit(1)
 window = '{"address":"0x1","class":"firefox","title":"test","pid":1}'
-print('[' + window + ']' if sys.argv[-1] == 'clients' else window)
+extra = ',{"address":"0x2","class":"code","title":"fixture","pid":2}' if (root / 'second-window').exists() else ''
+print('[' + window + extra + ']' if sys.argv[-1] == 'clients' else window)
 "#,
         )
         .unwrap();
@@ -43,6 +44,7 @@ print('[' + window + ']' if sys.argv[-1] == 'clients' else window)
         let mut cmd = Command::new(binary);
         cmd.args(["--config", "/dev/null", "--database"])
             .arg(&self.db)
+            .env("HOME", self.root.path())
             .env("PATH", self.root.path().join("bin"))
             .env("NAGORI_TEST_ROOT", self.root.path())
             .env("XDG_RUNTIME_DIR", self.root.path())
@@ -313,4 +315,59 @@ fn killed_daemon_releases_lock_and_recovers_unfinished_gap() {
         Some(1)
     );
     restarted.terminate();
+}
+
+#[test]
+fn killed_daemon_preserves_short_switch_and_restarts_without_bridging_the_gap() {
+    use std::io::Write;
+    let desktop = Desktop::new();
+    fs::write(desktop.root.path().join("second-window"), "fixture").unwrap();
+    let listener = desktop.listener();
+    let mut daemon = desktop.daemon();
+    let mut peer = None;
+    wait_until(Duration::from_secs(5), || match listener.accept() {
+        Ok((stream, _)) => {
+            peer = Some(stream);
+            true
+        }
+        Err(_) => false,
+    });
+    let mut peer = peer.unwrap();
+    wait_until(Duration::from_secs(5), || {
+        desktop.scalar("SELECT COUNT(*) FROM intervals WHERE kind='focused' AND app_class='firefox' AND ended_at IS NULL")==Some(1)
+    });
+    peer.write_all(b"activewindowv2>>0x2\n").unwrap();
+    wait_until(Duration::from_secs(2), || {
+        desktop.scalar("SELECT COUNT(*) FROM intervals WHERE kind='focused' AND app_class='code' AND ended_at IS NULL")==Some(1)
+    });
+    thread::sleep(Duration::from_millis(1100));
+    peer.write_all(b"activewindowv2>>0x1\n").unwrap();
+    wait_until(Duration::from_secs(2), || {
+        desktop.scalar("SELECT COUNT(*) FROM intervals WHERE kind='focused' AND app_class='code' AND ended_at>started_at")==Some(1)
+    });
+    daemon.0.kill().unwrap();
+    daemon.0.wait().unwrap();
+    drop(peer);
+    thread::sleep(Duration::from_millis(1100));
+    let mut restarted = desktop.daemon();
+    let mut new_peer = None;
+    wait_until(Duration::from_secs(5), || match listener.accept() {
+        Ok((stream, _)) => {
+            new_peer = Some(stream);
+            true
+        }
+        Err(_) => false,
+    });
+    wait_until(Duration::from_secs(5), || {
+        desktop.scalar("SELECT COUNT(*) FROM intervals WHERE kind='focused' AND ended_at IS NULL")
+            == Some(1)
+    });
+    assert_eq!(
+        desktop.scalar("SELECT COUNT(*) FROM daemon_runs WHERE stop_kind='recovered'"),
+        Some(1)
+    );
+    assert_eq!(desktop.scalar("SELECT COUNT(*) FROM intervals WHERE kind='focused' AND app_class='code' AND focus_policy_version='event-focus-v1' AND ended_at-started_at BETWEEN 1 AND 5"),Some(1));
+    assert_eq!(desktop.scalar("SELECT COUNT(*) FROM intervals i JOIN unobserved_intervals g ON i.started_at<g.ended_at AND COALESCE(i.ended_at,unixepoch())>g.started_at WHERE i.kind='focused' AND g.ended_at>g.started_at"),Some(0));
+    restarted.terminate();
+    drop(new_peer);
 }

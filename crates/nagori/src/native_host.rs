@@ -26,13 +26,35 @@ struct NativeHostResponse<'a> {
     status: &'a str,
 }
 
-pub fn run(config: &Config, database: Option<&std::path::Path>) -> Result<()> {
+pub fn run(
+    database: Option<&std::path::Path>,
+    config_path: Option<&std::path::Path>,
+) -> Result<()> {
     let browser_class = launching_browser();
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
-    while let Some(message) = read_message(&mut stdin)? {
-        let status = handle_message(config, database, &message, browser_class)?;
-        write_message(&mut stdout, &NativeHostResponse { ok: true, status })?;
+    run_session(
+        &mut stdin,
+        &mut stdout,
+        database,
+        config_path,
+        browser_class,
+    )
+}
+
+fn run_session(
+    stdin: &mut impl Read,
+    stdout: &mut impl Write,
+    database: Option<&std::path::Path>,
+    config_path: Option<&std::path::Path>,
+    browser_class: Option<&str>,
+) -> Result<()> {
+    let mut storage = None;
+    while let Some(message) = read_message(stdin)? {
+        // Persistent browser ports must respect privacy edits immediately.
+        let config = Config::load(config_path)?;
+        let status = handle_message(&config, database, &message, browser_class, &mut storage)?;
+        write_message(stdout, &NativeHostResponse { ok: true, status })?;
     }
     Ok(())
 }
@@ -42,6 +64,7 @@ fn handle_message(
     database: Option<&std::path::Path>,
     message: &BrowserDomainMessage,
     browser_class: Option<&str>,
+    storage: &mut Option<Storage>,
 ) -> Result<&'static str> {
     if message.kind != "active-domain" && message.kind != "clear-domain" {
         return Ok("ignored");
@@ -70,7 +93,14 @@ fn handle_message(
         return Ok("stale");
     }
 
-    let mut storage = Storage::open_with_mode(database, config, StorageOpenMode::ReadWriteMigrate)?;
+    if storage.is_none() {
+        *storage = Some(Storage::open_with_mode(
+            database,
+            config,
+            StorageOpenMode::ReadWriteIngest,
+        )?);
+    }
+    let storage = storage.as_mut().expect("initialized ingestion connection");
     storage.record_browser_state(
         &source,
         &app_class,
@@ -187,6 +217,60 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn persistent_session_reloads_privacy_settings_between_messages() {
+        use std::{io::Write, path::PathBuf};
+        struct Responses {
+            bytes: Vec<u8>,
+            config: PathBuf,
+        }
+        impl Write for Responses {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                std::fs::write(&self.config, "[privacy]\nbrowser_domains = false\n")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("privacy.db");
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[privacy]\nbrowser_domains = true\n").unwrap();
+        let mut frames = Vec::new();
+        for domain in ["first.example", "second.example"] {
+            let json = serde_json::to_vec(&serde_json::json!({
+                "type":"active-domain", "domain": domain,
+                "timestamp":crate::clock::unix_now(),
+            }))
+            .unwrap();
+            frames.extend_from_slice(&(json.len() as u32).to_le_bytes());
+            frames.extend(json);
+        }
+        let mut responses = Responses {
+            bytes: Vec::new(),
+            config: config.clone(),
+        };
+        super::run_session(
+            &mut Cursor::new(frames),
+            &mut responses,
+            Some(&db),
+            Some(&config),
+            Some("zen"),
+        )
+        .unwrap();
+        let mut frames = Cursor::new(responses.bytes);
+        for expected in ["recorded", "disabled"] {
+            use std::io::Read;
+            let mut length = [0; 4];
+            frames.read_exact(&mut length).unwrap();
+            let mut body = vec![0; u32::from_le_bytes(length) as usize];
+            frames.read_exact(&mut body).unwrap();
+            let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(response["status"], expected);
+        }
+    }
+
+    #[test]
     fn signed_firefox_messages_use_launching_browser_identity() {
         use super::{browser_executable, browser_identity};
         for (executable, class) in [
@@ -225,7 +309,8 @@ mod tests {
             "audible_domains":["www.youtube.com", "file:///private"]
         }))
         .unwrap();
-        super::handle_message(&config, Some(&db), &message, Some("zen")).unwrap();
+        let mut ingest = None;
+        super::handle_message(&config, Some(&db), &message, Some("zen"), &mut ingest).unwrap();
         let storage = crate::storage::Storage::open(Some(&db), &config).unwrap();
         let rows = storage.media_intervals_between(now, now + 30).unwrap();
         assert_eq!(rows.len(), 1);
@@ -236,7 +321,7 @@ mod tests {
             "audible_domains":[]
         }))
         .unwrap();
-        super::handle_message(&config, Some(&db), &message, Some("zen")).unwrap();
+        super::handle_message(&config, Some(&db), &message, Some("zen"), &mut ingest).unwrap();
         assert!(
             storage
                 .media_intervals_between(now, now + 30)

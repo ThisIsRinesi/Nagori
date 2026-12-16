@@ -188,7 +188,9 @@ pub fn browser_activity_from_domains(
 
 pub fn is_browser_class(app_class: &str) -> bool {
     matches!(
-        app_class.to_ascii_lowercase().as_str(),
+        crate::identity::canonical_app_class(app_class)
+            .to_ascii_lowercase()
+            .as_str(),
         "zen"
             | "firefox"
             | "librewolf"

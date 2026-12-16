@@ -11,6 +11,10 @@ pub struct Config {
     #[serde(default)]
     pub tracking: TrackingConfig,
     #[serde(default)]
+    pub discovery: DiscoveryConfig,
+    #[serde(default)]
+    pub narration: crate::narration::NarrationConfig,
+    #[serde(default)]
     pub apps: BTreeMap<String, AppConfig>,
     #[serde(default)]
     pub goals: GoalsConfig,
@@ -38,6 +42,32 @@ pub struct PrivacyConfig {
 
 fn default_browser_domains() -> bool {
     true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct DiscoveryConfig {
+    pub enabled: bool,
+    pub store: Option<PathBuf>,
+    pub idle_grace_seconds: u64,
+    pub source_label: String,
+}
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            store: None,
+            idle_grace_seconds: 300,
+            source_label: "local-activity".into(),
+        }
+    }
+}
+impl DiscoveryConfig {
+    pub fn valid(&self) -> bool {
+        (60..=3600).contains(&self.idle_grace_seconds)
+            && self.store.as_ref().is_none_or(|p| p.is_absolute())
+            && crate::living::validate_source(&self.source_label).is_ok()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -355,6 +385,8 @@ impl Default for Config {
             path: default_config_path(),
             privacy: PrivacyConfig::default(),
             tracking: TrackingConfig::default(),
+            discovery: DiscoveryConfig::default(),
+            narration: crate::narration::NarrationConfig::default(),
             apps: BTreeMap::new(),
             goals: GoalsConfig::default(),
         }
@@ -454,7 +486,7 @@ fn warn_non_positive_duration(warnings: &mut Vec<ConfigWarning>, field: &str, va
     }
 }
 
-fn default_config_path() -> PathBuf {
+pub fn default_config_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("nagori")
@@ -495,6 +527,17 @@ fn normalize_category(value: &str) -> String {
 fn pattern_matches(haystack: &str, needle: &str) -> bool {
     let needle = needle.trim().to_lowercase();
     !needle.is_empty() && haystack.contains(&needle)
+}
+
+/// Resolve existing legacy configuration without modifying it.
+pub fn existing_config_path() -> PathBuf {
+    let current = default_config_path();
+    let legacy = legacy_config_path();
+    if !current.exists() && legacy.exists() {
+        legacy
+    } else {
+        current
+    }
 }
 
 #[cfg(test)]

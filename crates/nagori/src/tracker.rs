@@ -27,6 +27,10 @@ pub struct Tracker {
     last_audio_at: Option<i64>,
     last_resume_at: Option<i64>,
     outage_interval_id: Option<i64>,
+    discovery_signal: tokio::sync::watch::Sender<crate::discovery_lifecycle::scheduler::Signal>,
+    discovery_games: HashSet<String>,
+    discovery_idle: crate::discovery_lifecycle::scheduler::IdleSignals,
+    discovery_audio: bool,
 }
 
 #[derive(Default)]
@@ -36,6 +40,7 @@ struct TrackerState {
     open_interval_ids: HashMap<String, i64>,
     active_address: Option<String>,
     focused: Option<FocusedInterval>,
+    last_focus_observed_at: Option<i64>,
     focus_paused: bool,
     session_pause: Option<SessionPauseInterval>,
     sleep_pause: Option<SleepPauseInterval>,
@@ -80,7 +85,8 @@ struct SleepPauseInterval {
 }
 
 impl Tracker {
-    pub fn new(storage: Storage, config: Config) -> Self {
+    pub fn new(mut storage: Storage, config: Config) -> Self {
+        storage.enable_event_focus_policy();
         Self {
             storage,
             config,
@@ -93,6 +99,10 @@ impl Tracker {
             last_audio_at: None,
             last_resume_at: None,
             outage_interval_id: None,
+            discovery_signal: tokio::sync::watch::channel(Default::default()).0,
+            discovery_games: HashSet::new(),
+            discovery_idle: Default::default(),
+            discovery_audio: false,
         }
     }
 
@@ -106,16 +116,33 @@ impl Tracker {
             );
         }
         // Cancellation covers startup, snapshot queries and monitor setup too.
+        let mut analysis = tokio::spawn(crate::discovery_lifecycle::scheduler::run(
+            self.discovery_signal.subscribe(),
+            self.storage.path().to_owned(),
+            self.config.path.clone(),
+            self.config.discovery.clone(),
+        ));
         let mut terminate = terminate_signal();
         let result = tokio::select! {
             result = self.track_events() => Some(result),
             _ = tokio::signal::ctrl_c() => None,
             _ = recv_terminate_signal(&mut terminate) => None,
         };
-        match result {
+        let result = match result {
             Some(result) => result,
             None => self.shutdown(),
+        };
+        self.discovery_signal.send_modify(|s| {
+            s.shutdown = true;
+            s.available = false;
+        });
+        if tokio::time::timeout(Duration::from_secs(3), &mut analysis)
+            .await
+            .is_err()
+        {
+            analysis.abort();
         }
+        result
     }
 
     async fn track_events(&mut self) -> Result<()> {
@@ -153,6 +180,9 @@ impl Tracker {
         idle_monitor_retry.tick().await;
 
         loop {
+            self.discovery_games
+                .retain(|a| self.state.windows.contains_key(a));
+            self.publish_discovery_signal();
             tokio::select! {
                 connection = async {
                     time::sleep_until(reconnect_at).await;
@@ -245,39 +275,83 @@ impl Tracker {
                         }
                     }
                 }
-                idle_event = next_idle_event(&mut idle_monitor), if self.config.tracking.pause_on_session_idle => {
+                idle_event = next_idle_event(&mut idle_monitor), if self.config.tracking.pause_on_session_idle || self.config.discovery.store.is_some() => {
                     match idle_event {
                         Ok(Some(event)) => {
-                            if self.observing { self.apply_idle_event(event).await?; }
+                            self.discovery_idle.observe_wayland(Some(matches!(event,session::IdleEvent::Idled{..})));
+                            self.publish_discovery_signal();
+                            if self.observing && self.config.tracking.pause_on_session_idle { self.apply_idle_event(event).await?; }
                         },
                         Ok(None) => {
                             warn!("Wayland idle monitor disconnected");
-                            idle_monitor = None;
+                            idle_monitor = None;self.discovery_idle.observe_wayland(None);
                         }
                         Err(error) => {
                             warn!("Wayland idle monitor failed: {error:#}");
-                            idle_monitor = None;
+                            idle_monitor = None;self.discovery_idle.observe_wayland(None);
                         }
                     }
                 }
                 _ = sleep_monitor_retry.tick(), if sleep_monitor.is_none() => {
                     sleep_monitor = self.connect_sleep_monitor().await;
                 }
-                _ = idle_monitor_retry.tick(), if idle_monitor.is_none() && self.config.tracking.pause_on_session_idle => {
+                _ = idle_monitor_retry.tick(), if idle_monitor.is_none() && (self.config.tracking.pause_on_session_idle || self.config.discovery.store.is_some()) => {
                     idle_monitor = self.connect_idle_monitor().await;
                 }
             }
         }
     }
 
+    fn publish_discovery_signal(&mut self) {
+        let next = crate::discovery_lifecycle::scheduler::Signal {
+            idle: self.discovery_idle.idle(),
+            tracking_available: self.observing && self.state.sleep_pause.is_none(),
+            available: self.observing
+                && self.state.sleep_pause.is_none()
+                && self.discovery_idle.available(),
+            gaming: !self.discovery_games.is_empty(),
+            audio: self.discovery_audio,
+            shutdown: false,
+        };
+        self.discovery_signal.send_if_modified(|s| {
+            if *s == next {
+                false
+            } else {
+                *s = next;
+                true
+            }
+        });
+    }
+    fn observe_discovery_game(&mut self, w: &Window) {
+        let known = [Some(w.class.as_str()), w.initial_class.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|s| {
+                s.to_lowercase().starts_with("steam_app_") || s.eq_ignore_ascii_case("gamescope")
+            });
+        if known
+            || matches!(
+                self.config.app_category(&w.class).as_str(),
+                "game" | "gaming" | "games"
+            )
+        {
+            self.discovery_games.insert(w.address.clone());
+        }
+    }
     fn begin_outage(&mut self, now: i64) -> Result<()> {
+        self.begin_outage_from(now, "hyprland-disconnect")
+    }
+
+    fn begin_outage_from(&mut self, now: i64, source: &str) -> Result<()> {
         self.observing = false;
+        self.discovery_idle = Default::default();
+        self.publish_discovery_signal();
         if self.outage_interval_id.is_some() || self.state.sleep_pause.is_some() {
             return Ok(());
         }
         let boundary = self.last_observed_at.unwrap_or(now).min(now);
         self.storage.close_media_system(boundary)?;
-        let id = self.storage.begin_observation_gap(boundary)?;
+        let id = self.storage.begin_observation_gap_from(boundary, source)?;
         self.state = TrackerState::default();
         self.outage_interval_id = Some(id);
         self.observation_started_at = None;
@@ -297,14 +371,25 @@ impl Tracker {
             Event::WindowOpened(window) => self.open_window(window)?,
             Event::WindowClosed { address } => self.close_window(&address)?,
             Event::FocusChanged { address } => {
-                if let Some(address) = address {
-                    self.refresh_window_details(&address).await?;
-                    if !self.state.windows.contains_key(&address) {
-                        self.reconcile().await?;
-                    }
-                    self.set_active_window(Some(&address))?;
+                let received_at = clock::unix_now();
+                if address
+                    .as_ref()
+                    .is_some_and(|a| !self.state.windows.contains_key(a))
+                {
+                    // Foreground identity is unresolved. Do not retain the old
+                    // app or call this observed inactivity: resume only from a
+                    // fresh compositor snapshot through the existing reconnect.
+                    self.last_observed_at = Some(received_at);
+                    self.begin_outage_from(received_at, "focus-identity-unresolved")?;
                 } else {
-                    self.set_active_window(None)?;
+                    let changed = self.state.active_address.as_deref() != address.as_deref();
+                    self.set_active_window_at(address.as_deref(), received_at)?;
+                    if changed && let Some(address) = address {
+                        // Preserve metadata/terminal identity refresh, but never
+                        // delay recording a known foreground change for IPC.
+                        self.refresh_window_details(&address).await?;
+                        self.sync_focused_interval()?;
+                    }
                 }
             }
             Event::WindowTitleChanged { address } => {
@@ -348,6 +433,7 @@ impl Tracker {
         }
 
         for mut window in snapshot.windows {
+            self.observe_discovery_game(&window);
             window.class = self.canonical_class(&window.class);
             self.open_window(window)?;
         }
@@ -362,6 +448,7 @@ impl Tracker {
         let mut app_open_counts = HashMap::<String, usize>::new();
 
         for mut window in snapshot.windows {
+            self.observe_discovery_game(&window);
             window.class = self.canonical_class(&window.class);
             if terminal::should_track_class(&window.class) {
                 *app_open_counts.entry(window.class.clone()).or_default() += 1;
@@ -438,6 +525,7 @@ impl Tracker {
     }
 
     fn open_window(&mut self, mut window: Window) -> Result<()> {
+        self.observe_discovery_game(&window);
         window.class = self.canonical_class(&window.class);
 
         if self
@@ -510,8 +598,19 @@ impl Tracker {
     }
 
     fn set_active_window(&mut self, address: Option<&str>) -> Result<()> {
+        self.set_active_window_at(address, clock::unix_now())
+    }
+
+    fn set_active_window_at(&mut self, address: Option<&str>, at: i64) -> Result<()> {
+        if self
+            .state
+            .last_focus_observed_at
+            .is_some_and(|last| at < last)
+        {
+            return Ok(());
+        }
         self.state.active_address = address.map(ToOwned::to_owned);
-        self.sync_focused_interval()
+        self.sync_focused_interval_at(at)
     }
 
     #[cfg(test)]
@@ -593,6 +692,7 @@ impl Tracker {
                 interval_id,
             });
         self.state.focus_paused = kind.is_some();
+        self.state.last_focus_observed_at = Some(now);
         if kind.is_none() {
             self.last_resume_at = Some(at);
         }
@@ -606,6 +706,7 @@ impl Tracker {
         match session::status().await {
             Ok(status) => self.apply_session_status(status, clock::unix_now())?,
             Err(error) => {
+                self.discovery_idle.observe_session(None);
                 debug!("session status unavailable: {error:#}");
             }
         }
@@ -613,6 +714,9 @@ impl Tracker {
     }
 
     fn apply_session_status(&mut self, status: session::SessionStatus, now: i64) -> Result<()> {
+        self.discovery_idle
+            .observe_session(Some(status.idle || status.locked));
+        self.discovery_audio = status.audio_playing;
         let sources = if status.locked {
             Vec::new()
         } else {
@@ -806,6 +910,8 @@ impl Tracker {
     async fn refresh_window_details(&mut self, address: &str) -> Result<()> {
         match hyprland::active_window_details().await {
             Ok(Some(mut window)) if window.address == address => {
+                let was_active = self.state.active_address.as_deref() == Some(address);
+                self.observe_discovery_game(&window);
                 window.class = self.canonical_class(&window.class);
                 if self
                     .state
@@ -816,6 +922,9 @@ impl Tracker {
                     self.close_window(address)?;
                 }
                 self.open_window(window)?;
+                if was_active {
+                    self.state.active_address = Some(address.to_owned());
+                }
             }
             Ok(_) => {}
             Err(error) => {
@@ -871,42 +980,52 @@ impl Tracker {
     }
 
     fn sync_focused_interval_at(&mut self, now: i64) -> Result<()> {
-        let target = self.focus_target();
-
-        if let (Some(focused), Some(target)) = (self.state.focused.as_ref(), target.as_ref())
-            && focused.matches_target(target)
+        if self
+            .state
+            .last_focus_observed_at
+            .is_some_and(|last| now < last)
         {
             return Ok(());
         }
-
-        if let Some(previous) = self.state.focused.take() {
-            self.storage.close_interval(previous.interval_id, now)?;
-        }
-
-        let Some(target) = target else {
-            return Ok(());
+        let target = self.focus_target();
+        let unchanged = match (self.state.focused.as_ref(), target.as_ref()) {
+            (Some(focused), Some(target)) => focused.matches_target(target),
+            (None, None) => true,
+            _ => false,
         };
+        if !unchanged {
+            self.commit_focus(target, now)?;
+        }
+        self.state.last_focus_observed_at = Some(now);
+        Ok(())
+    }
 
-        let interval_id = self.storage.start_interval_with_metadata(
-            IntervalKind::Focused,
-            &target.app_class,
-            IntervalMetadata {
-                window_address: Some(&target.address),
-                title: target.title.as_deref(),
-                workspace: target.workspace.as_deref(),
-                monitor: target.monitor.as_deref(),
-            },
-            now,
+    fn commit_focus(&mut self, target: Option<FocusTarget>, at: i64) -> Result<()> {
+        let interval_id = self.storage.replace_focused_interval(
+            self.state.focused.as_ref().map(|f| f.interval_id),
+            target.as_ref().map(|t| {
+                (
+                    t.app_class.as_str(),
+                    IntervalMetadata {
+                        window_address: Some(&t.address),
+                        title: t.title.as_deref(),
+                        workspace: t.workspace.as_deref(),
+                        monitor: t.monitor.as_deref(),
+                    },
+                )
+            }),
+            at,
         )?;
-
-        self.state.focused = Some(FocusedInterval {
-            address: target.address,
-            app_class: target.app_class,
-            title: target.title,
-            workspace: target.workspace,
-            monitor: target.monitor,
-            interval_id,
-        });
+        self.state.focused = interval_id
+            .zip(target)
+            .map(|(interval_id, target)| FocusedInterval {
+                address: target.address,
+                app_class: target.app_class,
+                title: target.title,
+                workspace: target.workspace,
+                monitor: target.monitor,
+                interval_id,
+            });
         Ok(())
     }
 
@@ -937,7 +1056,10 @@ impl Tracker {
     }
 
     fn shutdown(&mut self) -> Result<()> {
-        let now = clock::unix_now();
+        self.shutdown_at(clock::unix_now())
+    }
+
+    fn shutdown_at(&mut self, now: i64) -> Result<()> {
         self.storage.close_media_system(now)?;
         if let Some(previous) = self.state.focused.take() {
             debug!("closing focused interval for {}", previous.app_class);
@@ -1334,25 +1456,153 @@ mod tests {
     }
 
     #[test]
-    fn focus_switch_replaces_focused_interval() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config::default();
-        let storage = Storage::open(Some(&dir.path().join("test.db")), &config).unwrap();
-        let mut tracker = Tracker::new(storage, config);
-
-        tracker.open_window(window("0x1", "firefox")).unwrap();
-        tracker.open_window(window("0x2", "code")).unwrap();
-        tracker.set_active_window(Some("0x1")).unwrap();
-        tracker.set_active_window(Some("0x2")).unwrap();
-
-        assert_eq!(
+    fn short_visits_are_recorded_immediately_without_confirmation() {
+        for duration in [1, 10] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut tracker = timed_tracker(&dir);
             tracker
                 .state
-                .focused
-                .as_ref()
-                .map(|focused| focused.address.as_str()),
-            Some("0x2")
+                .windows
+                .insert("0x2".into(), window("0x2", "code"));
+            tracker.set_active_window_at(Some("0x2"), 200).unwrap();
+            assert_eq!(tracker.state.focused.as_ref().unwrap().app_class, "code");
+            tracker
+                .set_active_window_at(Some("0x1"), 200 + duration)
+                .unwrap();
+            tracker.commit_focus(None, 300).unwrap();
+            let rows = tracker.storage.focused_timeline_between(100, 300).unwrap();
+            assert_eq!(
+                rows.iter()
+                    .map(|r| (r.app_class.as_str(), r.started_at, r.ended_at))
+                    .collect::<Vec<_>>(),
+                vec![
+                    ("firefox", 100, 200),
+                    ("code", 200, 200 + duration),
+                    ("firefox", 200 + duration, 300)
+                ]
+            );
+            assert_eq!(
+                rows.iter().map(|r| r.ended_at - r.started_at).sum::<i64>(),
+                200
+            );
+            assert!(rows.windows(2).all(|r| r[0].ended_at <= r[1].started_at));
+        }
+    }
+
+    #[test]
+    fn no_window_or_disappearing_window_stops_focus_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracker = timed_tracker(&dir);
+        tracker
+            .state
+            .windows
+            .insert("0x2".into(), window("0x2", "code"));
+        tracker.set_active_window_at(Some("0x2"), 200).unwrap();
+        tracker.set_active_window_at(None, 210).unwrap();
+        assert!(tracker.state.focused.is_none());
+        tracker
+            .set_active_window_at(Some("missing-window"), 220)
+            .unwrap();
+        assert!(tracker.state.focused.is_none());
+        tracker.set_active_window_at(Some("0x1"), 250).unwrap();
+        tracker.commit_focus(None, 300).unwrap();
+        let rows = tracker.storage.focused_timeline_between(100, 300).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.started_at, r.ended_at))
+                .collect::<Vec<_>>(),
+            vec![(100, 200), (200, 210), (250, 300)]
         );
+    }
+
+    #[test]
+    fn rapid_switches_survive_and_late_idle_still_trims_all_fragments() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracker = timed_tracker(&dir);
+        tracker
+            .state
+            .windows
+            .insert("0x2".into(), window("0x2", "code"));
+        tracker
+            .state
+            .windows
+            .insert("0x3".into(), window("0x3", "music"));
+        for (at, address) in [(200, "0x2"), (201, "0x3"), (202, "0x1"), (203, "0x2")] {
+            tracker.set_active_window_at(Some(address), at).unwrap();
+        }
+        tracker
+            .set_session_pause(Some(SessionIntervalKind::Idle), Some("test"), 202, 210)
+            .unwrap();
+        assert!(tracker.state.focused.is_none());
+        tracker.set_session_pause(None, None, 250, 250).unwrap();
+        let rows = tracker.storage.focused_timeline_between(100, 300).unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.ended_at > r.started_at)
+                .map(|r| (r.app_class.as_str(), r.started_at, r.ended_at))
+                .collect::<Vec<_>>(),
+            vec![
+                ("firefox", 100, 200),
+                ("code", 200, 201),
+                ("music", 201, 202),
+                ("code", 250, 300)
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicates_and_explicitly_stale_observations_do_not_fabricate_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracker = timed_tracker(&dir);
+        tracker
+            .state
+            .windows
+            .insert("0x2".into(), window("0x2", "code"));
+        tracker.set_active_window_at(Some("0x2"), 200).unwrap();
+        let id = tracker.state.focused.as_ref().unwrap().interval_id;
+        tracker.set_active_window_at(Some("0x2"), 201).unwrap();
+        tracker.set_active_window_at(Some("0x1"), 199).unwrap();
+        assert_eq!(tracker.state.active_address.as_deref(), Some("0x2"));
+        assert_eq!(tracker.state.focused.as_ref().unwrap().interval_id, id);
+        tracker.commit_focus(None, 210).unwrap();
+        assert_eq!(
+            tracker
+                .storage
+                .focused_timeline_between(100, 210)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn failed_switch_rolls_back_and_does_not_advance_observation_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracker = timed_tracker(&dir);
+        tracker
+            .state
+            .windows
+            .insert("0x2".into(), window("0x2", "code"));
+        let connection = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
+        connection.execute_batch("CREATE TRIGGER fail_focus BEFORE INSERT ON intervals WHEN NEW.kind='focused' BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+        let id = tracker.state.focused.as_ref().unwrap().interval_id;
+        assert!(tracker.set_active_window_at(Some("0x2"), 200).is_err());
+        assert_eq!(tracker.state.focused.as_ref().unwrap().interval_id, id);
+        assert_eq!(tracker.state.last_focus_observed_at, Some(100));
+        assert!(
+            tracker
+                .storage
+                .unclosed_intervals()
+                .unwrap()
+                .iter()
+                .any(|i| i.id == id)
+        );
+        connection.execute_batch("DROP TRIGGER fail_focus").unwrap();
+        // Replay the SAME observation, not a later invented start time.
+        tracker.set_active_window_at(Some("0x2"), 200).unwrap();
+        tracker.commit_focus(None, 210).unwrap();
+        let rows = tracker.storage.focused_timeline_between(100, 210).unwrap();
+        assert_eq!((rows[0].ended_at, rows[1].started_at), (200, 200));
     }
 
     #[test]
@@ -1557,7 +1807,6 @@ mod tests {
             idle: false,
             idle_since_unix: None,
             locked: false,
-            stay_awake: false,
             audio_playing: false,
             audio_sources: Vec::new(),
             source: "loginctl",
@@ -1581,7 +1830,6 @@ mod tests {
                     idle: false,
                     idle_since_unix: None,
                     locked: false,
-                    stay_awake: false,
                     audio_playing: true,
                     audio_sources: vec![crate::session::AudioSource {
                         app_class: "wine64-preloader".into(),
@@ -1653,7 +1901,6 @@ mod tests {
             idle: true,
             idle_since_unix: None,
             locked: false,
-            stay_awake: false,
             audio_playing: true,
             audio_sources: Vec::new(),
             source: "test",
@@ -1725,12 +1972,279 @@ mod tests {
         ]);
 
         while let Some(event) = stream.next_event().await {
-            tracker.apply_event(event).await.unwrap();
+            // Unit replay is independent of the user's hyprctl. The complete
+            // async focus route (including metadata IPC) is exercised against
+            // a fake compositor in tests/daemon_lifecycle.rs.
+            if let crate::hyprland::Event::FocusChanged { address } = event {
+                tracker.set_active_window(address.as_deref()).unwrap();
+            } else {
+                tracker.apply_event(event).await.unwrap();
+            }
         }
 
         assert!(tracker.state.windows.is_empty());
         assert!(tracker.state.focused.is_none());
         assert!(tracker.state.open_interval_ids.is_empty());
+    }
+
+    #[test]
+    fn shutdown_during_short_visit_closes_the_actual_foreground() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracker = timed_tracker(&dir);
+        tracker
+            .state
+            .windows
+            .insert("0x2".into(), window("0x2", "code"));
+        tracker.set_active_window_at(Some("0x2"), 200).unwrap();
+        tracker.shutdown_at(210).unwrap();
+        let rows = tracker.storage.focused_timeline_between(100, 300).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.app_class.as_str(), r.started_at, r.ended_at))
+                .collect::<Vec<_>>(),
+            vec![("firefox", 100, 200), ("code", 200, 210)]
+        );
+        assert!(tracker.storage.unclosed_intervals().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reconnect_keeps_the_short_visit_and_excludes_the_outage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracker = timed_tracker(&dir);
+        tracker
+            .state
+            .windows
+            .insert("0x2".into(), window("0x2", "code"));
+        tracker.set_active_window_at(Some("0x2"), 200).unwrap();
+        tracker.last_observed_at = Some(210);
+        tracker.begin_outage(220).unwrap();
+        tracker.end_outage(300).unwrap();
+        tracker.observing = true;
+        tracker.observation_started_at = Some(300);
+        tracker
+            .apply_startup_snapshot(
+                Snapshot {
+                    windows: vec![window("0x1", "firefox")],
+                    active_address: Some("0x1".into()),
+                },
+                300,
+            )
+            .unwrap();
+        tracker.commit_focus(None, 320).unwrap();
+        let rows = tracker.storage.focused_timeline_between(100, 320).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.app_class.as_str(), r.started_at, r.ended_at))
+                .collect::<Vec<_>>(),
+            vec![
+                ("firefox", 100, 200),
+                ("code", 200, 210),
+                ("firefox", 300, 320)
+            ]
+        );
+        assert_eq!(
+            tracker
+                .storage
+                .session_totals_between(100, 320)
+                .unwrap()
+                .unobserved_seconds,
+            90
+        );
+    }
+
+    #[test]
+    fn browser_exclusivity_and_independent_media_survive_short_visits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracker = timed_tracker(&dir);
+        tracker
+            .state
+            .windows
+            .insert("0x2".into(), window("0x2", "code"));
+        for at in [100, 150, 200, 250] {
+            tracker
+                .storage
+                .record_browser_domain("fixture", "firefox", "fixture.example", at)
+                .unwrap();
+        }
+        tracker
+            .storage
+            .record_media_snapshot("system", &[("music".into(), String::new())], 100, 300)
+            .unwrap();
+        tracker.set_active_window_at(Some("0x2"), 200).unwrap();
+        tracker.set_active_window_at(Some("0x1"), 210).unwrap();
+        tracker.commit_focus(None, 300).unwrap();
+        tracker
+            .storage
+            .record_browser_state("fixture", "firefox", None, 300)
+            .unwrap();
+        tracker
+            .storage
+            .record_media_snapshot("system", &[], 300, 300)
+            .unwrap();
+        let domains = tracker.storage.browser_focused_intervals(100, 300).unwrap();
+        assert_eq!(
+            domains
+                .iter()
+                .map(|(_, r)| r.ended_at - r.started_at)
+                .sum::<i64>(),
+            190
+        );
+        assert!(
+            domains
+                .iter()
+                .all(|(_, r)| r.ended_at <= 200 || r.started_at >= 210)
+        );
+        let media = tracker.storage.media_intervals_between(100, 300).unwrap();
+        assert_eq!(
+            media.iter().map(|r| r.ended_at - r.started_at).sum::<i64>(),
+            200
+        );
+        assert_eq!(
+            tracker
+                .storage
+                .multitasking_between(100, 300, &tracker.config)
+                .unwrap()
+                .total_seconds,
+            200
+        );
+        let focus = tracker.storage.focused_timeline_between(100, 300).unwrap();
+        assert_eq!(
+            focus.iter().map(|r| r.ended_at - r.started_at).sum::<i64>(),
+            200
+        );
+        // Exclusive replacement is already shared with exploration/report tests;
+        // browser overlap here accounts for 190s and the app detour for 10s.
+        assert_eq!(
+            domains
+                .iter()
+                .map(|(_, r)| r.ended_at - r.started_at)
+                .sum::<i64>()
+                + 10,
+            200
+        );
+    }
+
+    #[test]
+    fn midnight_partitions_a_ten_second_visit_without_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracker = timed_tracker(&dir);
+        tracker
+            .state
+            .windows
+            .insert("0x2".into(), window("0x2", "code"));
+        let midnight =
+            crate::activity::midnight(chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap())
+                .unwrap();
+        tracker
+            .set_active_window_at(Some("0x2"), midnight - 5)
+            .unwrap();
+        tracker
+            .set_active_window_at(Some("0x1"), midnight + 5)
+            .unwrap();
+        tracker.commit_focus(None, midnight + 10).unwrap();
+        for (a, b) in [(midnight - 5, midnight), (midnight, midnight + 5)] {
+            assert_eq!(
+                tracker
+                    .storage
+                    .focus_policy_between(a, b)
+                    .unwrap()
+                    .recorded_focus_seconds,
+                5
+            );
+            assert_eq!(
+                tracker
+                    .storage
+                    .totals_between(a, b)
+                    .unwrap()
+                    .iter()
+                    .find(|r| r.app_class == "code")
+                    .unwrap()
+                    .focused_seconds,
+                5
+            );
+        }
+    }
+
+    #[test]
+    fn lock_resume_and_late_events_do_not_fill_a_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracker = timed_tracker(&dir);
+        tracker
+            .state
+            .windows
+            .insert("0x2".into(), window("0x2", "code"));
+        tracker.set_active_window_at(Some("0x2"), 200).unwrap();
+        tracker
+            .set_session_pause(Some(SessionIntervalKind::Locked), Some("test"), 205, 205)
+            .unwrap();
+        tracker.set_session_pause(None, None, 300, 300).unwrap();
+        tracker.set_active_window_at(Some("0x1"), 210).unwrap();
+        tracker.commit_focus(None, 305).unwrap();
+        let rows = tracker.storage.focused_timeline_between(100, 305).unwrap();
+        assert!(
+            rows.iter()
+                .all(|r| r.ended_at <= 205 || r.started_at >= 300)
+        );
+        assert_eq!(
+            tracker
+                .storage
+                .session_totals_between(100, 305)
+                .unwrap()
+                .locked_seconds,
+            95
+        );
+    }
+
+    #[tokio::test]
+    async fn unresolved_foreground_identity_opens_a_gap_instead_of_using_window_existence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracker = timed_tracker(&dir);
+        tracker
+            .apply_event(crate::hyprland::Event::FocusChanged {
+                address: Some("unknown-address".into()),
+            })
+            .await
+            .unwrap();
+        assert!(!tracker.observing);
+        assert!(tracker.outage_interval_id.is_some());
+        assert!(tracker.state.focused.is_none());
+        assert_eq!(
+            tracker
+                .storage
+                .conn
+                .query_row(
+                    "SELECT source FROM unobserved_intervals WHERE ended_at IS NULL",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            "focus-identity-unresolved"
+        );
+    }
+
+    #[test]
+    fn same_app_window_metadata_changes_preserve_time_without_duplicate_fragments() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracker = timed_tracker(&dir);
+        tracker.state.windows.insert(
+            "0x2".into(),
+            window_with_title("0x2", "firefox", "different title"),
+        );
+        tracker.set_active_window_at(Some("0x2"), 200).unwrap();
+        let id = tracker.state.focused.as_ref().unwrap().interval_id;
+        tracker.set_active_window_at(Some("0x2"), 201).unwrap();
+        assert_eq!(tracker.state.focused.as_ref().unwrap().interval_id, id);
+        tracker.commit_focus(None, 300).unwrap();
+        let rows = tracker.storage.focused_timeline_between(100, 300).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.app_class == "firefox"));
+        assert_eq!(rows[0].ended_at, rows[1].started_at);
+        assert_eq!(
+            rows.iter().map(|r| r.ended_at - r.started_at).sum::<i64>(),
+            200
+        );
+        // The existing context-insight title-fragment test checks that these
+        // contiguous same-app metadata rows generate the same analytical result.
     }
 
     fn window(address: &str, class: &str) -> Window {

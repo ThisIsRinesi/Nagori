@@ -56,21 +56,40 @@ pub fn build_data_export(
     config: &Config,
     options: DataExportOptions,
 ) -> Result<DataExport> {
+    storage.read_snapshot(|| build_data_export_in_snapshot(storage, steam, config, options))
+}
+
+fn build_data_export_in_snapshot(
+    storage: &Storage,
+    steam: &mut SteamResolver,
+    config: &Config,
+    options: DataExportOptions,
+) -> Result<DataExport> {
+    // Raw exports need only the selected bounds, not chart/routine analysis.
+    if options.scope == DataExportScope::Raw {
+        let period = report::period_for_storage(storage, options.lens, options.offset)?;
+        return Ok(DataExport {
+            schema_version: 1,
+            generated_at: clock::unix_now(),
+            timezone: clock::local_now().offset().to_string(),
+            query_start_ts: period.start_ts,
+            query_end_ts: period.query_end_ts,
+            raw: Some(storage.raw_export_between(period.start_ts, period.query_end_ts)?),
+            period: period.meta,
+            aggregate: None,
+        });
+    }
     let report =
         report::usage_report_for_period(storage, steam, config, options.lens, options.offset)?;
-    let raw = matches!(options.scope, DataExportScope::All | DataExportScope::Raw)
+    let raw = (options.scope == DataExportScope::All)
         .then(|| storage.raw_export_between(report.query_start_ts, report.query_end_ts))
         .transpose()?;
-    let aggregate = matches!(
-        options.scope,
-        DataExportScope::All | DataExportScope::Aggregate
-    )
-    .then(|| AggregateExport {
-        multitasking: report.multitasking.clone(),
-        app_totals: report.rows.clone(),
-        app_breakdown: report.apps.clone(),
-        daily_totals: report.daily.clone(),
-        insights: report.insights.clone(),
+    let aggregate = Some(AggregateExport {
+        multitasking: report.multitasking,
+        app_totals: report.rows,
+        app_breakdown: report.apps,
+        daily_totals: report.daily,
+        insights: report.insights,
     });
 
     Ok(DataExport {

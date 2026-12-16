@@ -1,0 +1,187 @@
+"""The record is painted once at display resolution. The platter, label and arm move independently."""
+
+from math import acos, atan2, cos, pi, sin, tau
+from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtGui import (
+    QPainter,
+    QPen,
+    QPixmap,
+    QColor,
+    QConicalGradient,
+    QRadialGradient,
+    QPainterPath,
+)
+
+from theme import alpha, mix, ink
+
+
+def vector(radius, angle):
+    return QPointF(radius * cos(angle), radius * sin(angle))
+
+
+def circle(p, center, r, color):
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(color)
+    p.drawEllipse(center, r, r)
+
+
+def ring(p, center, r, tint, width=1):
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(tint, width))
+    p.drawEllipse(center, r, r)
+
+
+def artwork(size, ratio, tracks):
+    side = round(size * ratio * 736 / 600)
+    pic = QPixmap(side, side)
+    pic.setDevicePixelRatio(ratio)
+    pic.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pic)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.scale(side / ratio / 736, side / ratio / 736)
+    p.translate(368, 368)
+    c = QPointF()
+    glow = QRadialGradient(c, 368)
+    glow.setColorAt(0, alpha(ink.colors[0], 60))
+    glow.setColorAt(0.78, alpha(ink.colors[0], 31))
+    glow.setColorAt(1, alpha(ink.colors[0], 0))
+    circle(p, c, 368, glow)
+    shadow = QRadialGradient(0, 8, 314)
+    shadow.setColorAt(0.91, alpha("#000000", 190))
+    shadow.setColorAt(1, alpha("#000000", 0))
+    circle(p, QPointF(0, 8), 314, shadow)
+    circle(p, c, 298, QColor("#0b0b10"))
+    ring(p, c, 297, QColor("#646269"), 1.4)
+    ring(p, c, 292, QColor("#282631"), 3)
+    # Use equal radial slots, sampling very dense histories at display resolution.
+    count = min(len(tracks), side)
+    width = 177 / count
+    for i in range(count):
+        track = tracks[i * len(tracks) // count]
+        radius = 283 - (i + 0.5) * width
+        color = track.app.tint
+        ring(
+            p,
+            c,
+            radius,
+            QColor(mix("#080812", color, 0.43 + 0.12 * (i % 3))),
+            max(0.8, width),
+        )
+        if width > 1.5:
+            ring(p, c, radius + width * 0.32, alpha(color, 205), min(2, width * 0.2))
+            ring(p, c, radius - width * 0.44, QColor("#0d0c14"), min(2.2, width * 0.18))
+    for j in range(108):
+        ring(p, c, 104 + j * 1.7, alpha("#030307", 138 if j % 4 else 202), 0.84)
+    for radius in (94, 97, 100, 286, 288):
+        ring(p, c, radius, alpha("#ffffff", 44), 0.8)
+    gloss = QConicalGradient(c, 32)
+    for half in (0, 0.5):
+        for at, opacity in [
+            (0, 0),
+            (0.08, 5),
+            (0.145, 63),
+            (0.17, 23),
+            (0.19, 50),
+            (0.24, 5),
+            (0.37, 1),
+            (0.41, 17),
+            (0.49, 0),
+        ]:
+            gloss.setColorAt(half + at, alpha("#fffdf3", opacity))
+    circle(p, c, 297, gloss)
+    p.end()
+    return pic
+
+
+def draw_record(p, c, r, pic, angle, position, tint, petal_width, preview):
+    p.save()
+    # Blit the stationary lighting at its native scale before rotating fine details.
+    half = pic.width() / pic.devicePixelRatio() / 2
+    p.drawPixmap(c - QPointF(half, half), pic)
+    p.translate(c)
+    p.scale(r / 300, r / 300)
+    center = QPointF()
+    p.save()
+    p.rotate(angle)
+    # Sparse curved index marks catch the light as the disc moves.
+    for i in range(120):
+        a = i * tau / 120
+        p.setPen(QPen(alpha("#fff9ee", 160 if i % 5 == 0 else 56), 1.3))
+        p.drawLine(vector(290, a), vector(295 if i % 5 == 0 else 292, a))
+    for i in range(41):
+        mark = 108 + ((i * 79) % 172)
+        p.setPen(QPen(alpha("#ffffff", 52), 0.9))
+        p.drawArc(
+            QRectF(-mark, -mark, mark * 2, mark * 2),
+            round(i * 137 * 16),
+            16 * (i % 13 + 2),
+        )
+    p.restore()
+    if preview is not None:
+        ring(p, center, 283 - 177 * preview, alpha("#ffffff", 220), 2.2)
+    ring(p, center, 283 - 177 * position, alpha(tint, 170), 1.5)
+    # Rosette printed on the centre label.
+    p.save()
+    p.rotate(angle)
+    circle(p, center, 91, QColor(tint))
+    for i in range(36):
+        p.rotate(10)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(alpha("#17111c", 155), 1.2))
+        p.drawEllipse(QRectF(-petal_width, -85, 2 * petal_width, 91))
+    p.rotate(12)
+    p.setPen(QPen(alpha("#17111c", 190), 3))
+    p.drawArc(QRectF(-87, -87, 174, 174), 0, 115 * 16)
+    circle(p, QPointF(0, -68), 6, QColor("#fff8eb"))
+    p.restore()
+    circle(p, center, 22, QColor("#121017"))
+    ring(p, center, 16, alpha(tint, 185), 1.5)
+    steel = QConicalGradient(center, 22)
+    for f, color in [
+        (0, "#565259"),
+        (0.18, "#fffdf6"),
+        (0.46, "#58545e"),
+        (0.68, "#e2ded9"),
+        (0.9, "#898392"),
+        (1, "#565259"),
+    ]:
+        steel.setColorAt(f, QColor(color))
+    circle(p, center, 9, steel)
+    # Fixed-length tonearm with its stylus on the current groove.
+    pivot = QPointF(278, -231)
+    length = 292
+    distance = 278**2 + 231**2
+    radius = 283 - position * 177
+    arm_angle = atan2(231, -278) - acos(
+        (distance + length**2 - radius**2) / (2 * distance**0.5 * length)
+    )
+    needle = pivot + vector(length, arm_angle)
+    p.save()
+    p.translate(pivot)
+    p.rotate(arm_angle * 180 / pi)
+    arm = QPainterPath(QPointF())
+    arm.lineTo(205, 0)
+    arm.cubicTo(238, 0, 242, 14, 269, 4)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    for dy, width, color in [
+        (6, 19, alpha("#000000", 100)),
+        (0, 12, QColor("#37353a")),
+        (0, 9, QColor("#b1afb4")),
+        (-2, 3, QColor("#f5f1ed")),
+    ]:
+        p.setPen(QPen(color, width))
+        p.drawPath(arm.translated(0, dy))
+    p.setPen(QPen(alpha("#ffffff", 90), 1.4))
+    p.setBrush(QColor("#222128"))
+    p.drawRoundedRect(QRectF(251, -10, 40, 24), 4, 4)
+    p.fillRect(QRectF(279, -9, 10, 22), QColor(tint))
+    p.restore()
+    circle(p, pivot, 32, QColor("#0d0e11"))
+    ring(p, pivot, 30, alpha("#cccccc", 135), 1.2)
+    steel.setCenter(pivot)
+    circle(p, pivot, 23, steel)
+    circle(p, pivot, 16, QColor("#23222a"))
+    ring(p, pivot, 13, alpha("#ffffff", 67))
+    circle(p, needle, 6, alpha(tint, 65))
+    circle(p, needle, 2.7, QColor(tint))
+    p.restore()

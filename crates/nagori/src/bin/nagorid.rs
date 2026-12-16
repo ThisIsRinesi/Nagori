@@ -4,8 +4,8 @@ use nagori::{config::Config, storage::Storage, tracker::Tracker};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
-#[command(name = "nagorid")]
-#[command(about = "Nagori foreground daemon for Hyprland/Omarchy")]
+#[command(name = "nagorid", version)]
+#[command(about = "Nagori foreground daemon for Hyprland")]
 struct Args {
     #[arg(long)]
     config: Option<PathBuf>,

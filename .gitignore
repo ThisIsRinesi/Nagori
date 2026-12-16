@@ -1,4 +1,5 @@
 /target/
+/dist/
 /.cache/
 *.db
 *.db-shm
@@ -7,7 +8,6 @@
 /.agents
 
 # Local development notes; keep these out of published source.
-/docs/DEVELOPMENT.md
 /docs/INSIGHTS_AUDIT.md
 
 __pycache__/

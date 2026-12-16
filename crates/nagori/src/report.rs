@@ -7,7 +7,7 @@ use crate::{
         self, AnalysisComparisonPeriod, AnalysisInput, AnalysisLens, AnalysisPeriod, Insight,
     },
     steam::SteamResolver,
-    storage::{AppTotals, AppWorkspaceTotals, DayTotals, FocusHeatCell, FocusedRollups, Storage},
+    storage::{AppTotals, AppWorkspaceTotals, DayTotals, FocusHeatCell, Storage},
 };
 use anyhow::{Context, Result};
 use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
@@ -68,12 +68,6 @@ pub struct UsageReport {
     pub insights: Vec<Insight>,
     pub predictions: Vec<crate::insights::Prediction>,
     pub widget_insight: Option<WidgetInsight>,
-}
-
-#[derive(Debug, Clone)]
-pub struct UsageReportWithRollups {
-    pub report: UsageReport,
-    pub rollups: FocusedRollups,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -198,15 +192,7 @@ pub fn usage_report(
     lens: Lens,
     days: u32,
 ) -> Result<UsageReport> {
-    Ok(usage_report_with_rollups_for_period_with_days(
-        storage,
-        steam,
-        config,
-        lens,
-        0,
-        Some(days.max(1)),
-    )?
-    .report)
+    usage_report_for_period_with_days(storage, steam, config, lens, 0, Some(days.max(1)))
 }
 
 pub fn usage_report_for_period(
@@ -216,10 +202,7 @@ pub fn usage_report_for_period(
     lens: Lens,
     offset: i32,
 ) -> Result<UsageReport> {
-    Ok(
-        usage_report_with_rollups_for_period_with_days(storage, steam, config, lens, offset, None)?
-            .report,
-    )
+    usage_report_for_period_with_days(storage, steam, config, lens, offset, None)
 }
 
 pub fn usage_report_for_period_with_days(
@@ -230,42 +213,9 @@ pub fn usage_report_for_period_with_days(
     offset: i32,
     trailing_days_override: Option<u32>,
 ) -> Result<UsageReport> {
-    Ok(usage_report_with_rollups_for_period_with_days(
-        storage,
-        steam,
-        config,
-        lens,
-        offset,
-        trailing_days_override,
-    )?
-    .report)
-}
-
-pub fn usage_report_with_rollups(
-    storage: &Storage,
-    steam: &mut SteamResolver,
-    config: &Config,
-    lens: Lens,
-    days: u32,
-) -> Result<UsageReportWithRollups> {
-    usage_report_with_rollups_for_period_with_days(
-        storage,
-        steam,
-        config,
-        lens,
-        0,
-        Some(days.max(1)),
-    )
-}
-
-pub fn usage_report_with_rollups_for_period(
-    storage: &Storage,
-    steam: &mut SteamResolver,
-    config: &Config,
-    lens: Lens,
-    offset: i32,
-) -> Result<UsageReportWithRollups> {
-    usage_report_with_rollups_for_period_with_days(storage, steam, config, lens, offset, None)
+    storage.read_snapshot(|| {
+        usage_report_in_snapshot(storage, steam, config, lens, offset, trailing_days_override)
+    })
 }
 
 pub fn insights_report_for_period(
@@ -279,6 +229,18 @@ pub fn insights_report_for_period(
 }
 
 pub fn widget_summary_for_period(
+    storage: &Storage,
+    steam: &mut SteamResolver,
+    config: &Config,
+    lens: Lens,
+    offset: i32,
+) -> Result<WidgetSummaryReport> {
+    storage.read_snapshot(|| {
+        widget_summary_for_period_in_snapshot(storage, steam, config, lens, offset)
+    })
+}
+
+fn widget_summary_for_period_in_snapshot(
     storage: &Storage,
     steam: &mut SteamResolver,
     config: &Config,
@@ -352,14 +314,14 @@ pub fn widget_summary_for_period(
     })
 }
 
-fn usage_report_with_rollups_for_period_with_days(
+fn usage_report_in_snapshot(
     storage: &Storage,
     steam: &mut SteamResolver,
     config: &Config,
     lens: Lens,
     offset: i32,
     trailing_days_override: Option<u32>,
-) -> Result<UsageReportWithRollups> {
+) -> Result<UsageReport> {
     let period = period_for_storage(storage, lens, offset)?;
     let baseline_end = Local
         .timestamp_opt(period.query_end_ts, 0)
@@ -400,18 +362,17 @@ fn usage_report_with_rollups_for_period_with_days(
         period.query_end_ts,
         &context,
     )?;
-    let heatmap = rollups.heatmap.clone();
+    let heatmap = rollups.heatmap;
     let focus_intervals = rollups
         .focus_intervals
-        .iter()
-        .cloned()
+        .into_iter()
         .map(|mut interval| {
             interval.app_class = steam.resolve_class(&interval.app_class);
             interval
         })
         .collect::<Vec<_>>();
-    let workspaces = rollups.workspaces.clone();
-    let app_workspaces = resolve_app_workspace_totals(rollups.app_workspaces.clone(), steam);
+    let workspaces = rollups.workspaces;
+    let app_workspaces = resolve_app_workspace_totals(rollups.app_workspaces, steam);
     let previous_period = previous_period_comparison(storage, steam, lens, &period)?;
     let mut insights = insights::analyze(AnalysisInput {
         rows: &rows,
@@ -499,11 +460,13 @@ fn usage_report_with_rollups_for_period_with_days(
         insights.insert(0, audio);
     }
     apply_configured_insight_labels(&mut insights, config);
+    insights.retain(insights::meaningful_subject);
+    insights::rank_findings(&mut insights);
 
     let generated_at = clock::unix_now();
     let widget_insight = widget_insight_for(&insights, generated_at);
 
-    let report = UsageReport {
+    Ok(UsageReport {
         predictions,
         multitasking,
         activity_analytics,
@@ -529,8 +492,7 @@ fn usage_report_with_rollups_for_period_with_days(
         heatmap,
         insights,
         widget_insight,
-    };
-    Ok(UsageReportWithRollups { report, rollups })
+    })
 }
 
 impl From<UsageReport> for InsightsReport {
@@ -553,16 +515,6 @@ impl From<UsageReport> for InsightsReport {
             },
             insights: report.insights,
         }
-    }
-}
-
-pub fn rows_for_lens(storage: &Storage, lens: Lens) -> Result<Vec<AppTotals>> {
-    match lens {
-        Lens::Day => storage.totals_for_today(),
-        Lens::Week => storage.totals_for_week(),
-        Lens::Month => storage.totals_for_month(),
-        Lens::Year => storage.totals_for_year(),
-        Lens::Life => storage.totals_all_time(),
     }
 }
 
@@ -715,6 +667,20 @@ pub fn activity_detail(
     kind: &str,
     key: &str,
 ) -> Result<crate::activity::ActivityAnalytics> {
+    storage.read_snapshot(|| {
+        activity_detail_in_snapshot(storage, steam, config, lens, offset, kind, key)
+    })
+}
+
+fn activity_detail_in_snapshot(
+    storage: &Storage,
+    steam: &mut SteamResolver,
+    config: &Config,
+    lens: Lens,
+    offset: i32,
+    kind: &str,
+    key: &str,
+) -> Result<crate::activity::ActivityAnalytics> {
     let period = period_for_storage(storage, lens, offset)?;
     let baseline_end = if offset == 0 {
         clock::local_now().date_naive()
@@ -736,7 +702,11 @@ pub fn activity_detail(
     )
 }
 
-fn period_for_storage(storage: &Storage, lens: Lens, offset: i32) -> Result<PeriodBounds> {
+pub(crate) fn period_for_storage(
+    storage: &Storage,
+    lens: Lens,
+    offset: i32,
+) -> Result<PeriodBounds> {
     let mut period = period_for_lens(lens, offset)?;
     if lens == Lens::Life {
         period.start_ts = storage.recording_start()?.unwrap_or(period.query_end_ts);
@@ -744,12 +714,12 @@ fn period_for_storage(storage: &Storage, lens: Lens, offset: i32) -> Result<Peri
     Ok(period)
 }
 
-struct PeriodBounds {
-    meta: Period,
+pub(crate) struct PeriodBounds {
+    pub(crate) meta: Period,
     start_date: Option<NaiveDate>,
     day_count: usize,
-    start_ts: i64,
-    query_end_ts: i64,
+    pub(crate) start_ts: i64,
+    pub(crate) query_end_ts: i64,
 }
 
 fn period_for_lens(lens: Lens, offset: i32) -> Result<PeriodBounds> {
@@ -857,7 +827,21 @@ fn daily_for_period(
     trailing_days_override: Option<u32>,
 ) -> Result<Vec<DayTotals>> {
     if lens == Lens::Life {
-        return storage.daily_totals(trailing_days_override.unwrap_or_else(|| lens.history_days()));
+        if let Some(days) = trailing_days_override {
+            return storage.daily_totals(days);
+        }
+        let start = Local
+            .timestamp_opt(period.start_ts, 0)
+            .single()
+            .context("invalid recording start")?
+            .date_naive();
+        let end = Local
+            .timestamp_opt(period.query_end_ts, 0)
+            .single()
+            .context("invalid recording end")?
+            .date_naive();
+        let days = (end - start).num_days().max(0) as usize + 1;
+        return storage.daily_totals_for_local_dates(start, days, period.query_end_ts);
     }
 
     let Some(start_date) = period.start_date else {
@@ -1158,6 +1142,49 @@ mod tests {
     }
 
     #[test]
+    fn navigation_preserves_rolling_and_calendar_periods() {
+        let today = clock::local_now().date_naive();
+        for lens in [Lens::Day, Lens::Week, Lens::Month, Lens::Year, Lens::Life] {
+            for offset in [0, -1, -2] {
+                let period = period_for_lens(lens, offset).unwrap();
+                if lens == Lens::Life {
+                    assert_eq!(period.meta.offset, 0);
+                    assert_eq!(period.meta.label, "Lifetime");
+                    continue;
+                }
+                assert_eq!(period.meta.offset, offset);
+                let start =
+                    NaiveDate::parse_from_str(period.meta.start_date.as_ref().unwrap(), "%Y-%m-%d")
+                        .unwrap();
+                let end =
+                    NaiveDate::parse_from_str(period.meta.end_date.as_ref().unwrap(), "%Y-%m-%d")
+                        .unwrap();
+                assert!(start <= end);
+                match lens {
+                    Lens::Week if offset == 0 => {
+                        assert_eq!(start, today - Duration::days(6));
+                        assert_eq!(end, today);
+                        assert_eq!(period.meta.label, "Last 7 days");
+                    }
+                    Lens::Month if offset == 0 => {
+                        assert_eq!(start, today - Duration::days(29));
+                        assert_eq!(end, today);
+                        assert_eq!(period.meta.label, "Last 30 days");
+                    }
+                    Lens::Week => {
+                        assert_eq!(start.weekday(), chrono::Weekday::Mon);
+                        assert_eq!(end - start, Duration::days(6));
+                    }
+                    Lens::Month => assert_eq!(start.day(), 1),
+                    Lens::Year => assert_eq!((start.month(), start.day()), (1, 1)),
+                    Lens::Day => assert_eq!(start, end),
+                    Lens::Life => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn life_period_ignores_offsets() {
         let period = period_for_lens(Lens::Life, -12).unwrap();
 
@@ -1194,6 +1221,59 @@ mod tests {
                 .all(|day| day.date.as_str() <= report.today_key.as_str())
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn month_reports_include_daily_composition_for_time_curves() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Config::default();
+        let mut storage = Storage::open(Some(&dir.path().join("nagori.db")), &config)?;
+        let mut steam = SteamResolver::default();
+
+        for offset in [0, -1] {
+            let period = period_for_lens(Lens::Month, offset)?;
+            let first_date =
+                NaiveDate::parse_from_str(period.meta.start_date.as_deref().unwrap(), "%Y-%m-%d")?;
+            let dates = [first_date, first_date + Duration::days(9)];
+            let run = storage.start_daemon_run(period.start_ts)?;
+            for (index, date) in dates.iter().enumerate() {
+                let start = local_midnight(*date)?.timestamp() + 3600;
+                let id = storage.start_interval(
+                    crate::storage::IntervalKind::Focused,
+                    if index == 0 { "editor" } else { "browser" },
+                    None,
+                    None,
+                    start,
+                )?;
+                storage.close_interval(id, start + 1200 + index as i64 * 600)?;
+            }
+            storage.finish_daemon_run(run.run_id, period.query_end_ts)?;
+            let report =
+                usage_report_for_period(&storage, &mut steam, &config, Lens::Month, offset)?;
+            let rows = &report.activity_analytics.daily_activity;
+            for date in dates {
+                assert!(
+                    rows.iter().any(|row| row.date == date.to_string()),
+                    "Month offset {offset} must supply daily rows for {date}"
+                );
+            }
+            assert_eq!(
+                rows.iter().map(|row| row.focused_seconds).sum::<i64>(),
+                report.total_focused_seconds
+            );
+            assert!(!report.activity_analytics.monthly_activity.is_empty());
+            assert!(
+                serde_json::to_value(&report)?["activity_analytics"]["daily_activity"].is_array()
+            );
+        }
+        let year = usage_report_for_period(&storage, &mut steam, &config, Lens::Year, 0)?;
+        assert!(year.activity_analytics.daily_activity.is_empty());
+        assert!(
+            serde_json::to_value(&year)?["activity_analytics"]
+                .get("daily_activity")
+                .is_none()
+        );
         Ok(())
     }
 

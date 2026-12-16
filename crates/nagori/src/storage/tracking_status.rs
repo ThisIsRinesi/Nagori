@@ -16,6 +16,10 @@ pub struct TrackingStatus {
 impl Storage {
     /// Read current health without scanning activity history or running analytics.
     pub fn tracking_status(&self, config: &Config, now: i64) -> Result<TrackingStatus> {
+        self.read_snapshot(|| self.tracking_status_in_snapshot(config, now))
+    }
+
+    fn tracking_status_in_snapshot(&self, config: &Config, now: i64) -> Result<TrackingStatus> {
         let run: Option<(i64, Option<i64>)> = self
             .conn
             .query_row(

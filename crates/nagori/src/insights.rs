@@ -1,5 +1,8 @@
 use crate::{
-    analytics, identity,
+    analytics::{
+        self, effective_app_count, format_duration, median, peak_hour, peak_weekday, percent, ratio,
+    },
+    identity,
     storage::{
         AppTotals, AppWorkspaceTotals, DayTotals, FocusHeatCell, TimelineInterval, WorkspaceTotals,
     },
@@ -104,6 +107,10 @@ impl std::ops::Deref for Prediction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum InsightKind {
+    ChangeDrivers,
+    VisitFrequency,
+    ReturnLoop,
+    ScheduleShift,
     UpcomingActivity,
     TopApp,
     StretchTrend,
@@ -189,7 +196,8 @@ pub struct RoutineEvidence {
     pub visit_start_window: Option<(u32, u32)>,
 }
 
-/// Personal-baseline evidence; durations are daily medians, not summed totals.
+/// Duration comparison with exact cohorts; supporting.method specifies whether
+/// values are daily medians or matched-cohort totals.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrendComparison {
     pub current_seconds: i64,
@@ -200,6 +208,20 @@ pub struct TrendComparison {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InsightSupport {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_apps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_basis: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contributions: Vec<ChangeContribution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prediction_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -296,6 +318,106 @@ pub struct InsightSupport {
     pub sleep_seconds: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unobserved_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChangeContribution {
+    pub app_class: String,
+    pub label: String,
+    pub current_seconds: i64,
+    pub baseline_seconds: i64,
+    pub delta_seconds: i64,
+}
+
+/// Browser applications are containers; only recorded website identities are
+/// meaningful insight subjects. Keep browser time in the underlying totals.
+pub(crate) fn meaningful_subject(item: &Insight) -> bool {
+    let s = &item.supporting;
+    if s.activity_kind.as_deref() == Some("domain") {
+        return true;
+    }
+    !s.app_class
+        .as_deref()
+        .is_some_and(crate::browser::is_browser_class)
+        && !(s.activity_kind.as_deref() == Some("app")
+            && s.activity_key
+                .as_deref()
+                .is_some_and(crate::browser::is_browser_class))
+        && !s
+            .related_apps
+            .iter()
+            .any(|a| crate::browser::is_browser_class(a))
+}
+
+/// Evidence strength and effect size precede presentation; activity diversity is
+/// enforced after sorting. Scores are editorial priorities, not probabilities.
+pub(crate) fn rank_findings(items: &mut [Insight]) {
+    for item in items.iter_mut() {
+        let s = &mut item.supporting;
+        let evidence = match item.confidence {
+            InsightConfidence::High => 3.0,
+            InsightConfidence::Medium => 2.0,
+            InsightConfidence::Low => 0.0,
+        };
+        let effect = s.comparison.as_ref().map_or(0.0, |c| {
+            ((c.current_seconds - c.baseline_seconds).abs() as f64
+                / c.baseline_seconds.max(60) as f64)
+                .min(2.0)
+        });
+        let informative = match item.kind {
+            InsightKind::ChangeDrivers
+            | InsightKind::StretchTrend
+            | InsightKind::ScheduleShift
+            | InsightKind::VisitFrequency => 3.0,
+            InsightKind::ReturnLoop
+            | InsightKind::AppHandoff
+            | InsightKind::PeriodComparison
+            | InsightKind::SameWeekdayPace => 2.0,
+            InsightKind::AppRoutine => 1.0,
+            _ => 0.0,
+        };
+        let key = format!(
+            "{:?}|{}|{}|{}|{}",
+            item.kind,
+            s.activity_key
+                .as_deref()
+                .or(s.app_class.as_deref())
+                .unwrap_or("all"),
+            s.period_start_date.as_deref().unwrap_or(""),
+            s.period_end_date.as_deref().unwrap_or(""),
+            s.routine.as_ref().map_or(String::new(), |r| format!(
+                "{}:{}:{}",
+                r.cadence, r.start_minute, r.end_minute
+            ))
+        );
+        let hash = key.bytes().fold(14695981039346656037u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(1099511628211)
+        });
+        s.finding_id = Some(format!("finding-{hash:016x}"));
+        s.method_version = Some(1);
+        s.rank_score = Some(evidence + informative + effect);
+    }
+    items.sort_by(|a, b| {
+        b.supporting
+            .rank_score
+            .partial_cmp(&a.supporting.rank_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.supporting.finding_id.cmp(&b.supporting.finding_id))
+    });
+    let mut seen = std::collections::BTreeSet::new();
+    let mut repeated = std::collections::BTreeSet::new();
+    for item in items.iter() {
+        let s = &item.supporting;
+        let key = s
+            .activity_key
+            .as_deref()
+            .or(s.app_class.as_deref())
+            .unwrap_or("all");
+        if !seen.insert(key.to_owned()) {
+            repeated.insert(s.finding_id.clone());
+        }
+    }
+    items.sort_by_key(|i| repeated.contains(&i.supporting.finding_id));
 }
 
 pub fn analyze(input: AnalysisInput<'_>) -> Vec<Insight> {
@@ -492,18 +614,6 @@ const MIN_AFFINITY_PAIR_SECONDS: i64 = 10 * 60;
 struct FocusBlock {
     app_class: String,
     duration_seconds: i64,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct HourTotal {
-    hour: u32,
-    focused_seconds: i64,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct WeekdayTotal {
-    weekday: u32,
-    focused_seconds: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -1448,46 +1558,12 @@ fn in_period(input: &AnalysisInput<'_>, day: &DayTotals) -> bool {
         && input.period.end_date.is_none_or(|b| day.date.as_str() <= b)
 }
 
-fn median(sorted: &[i64]) -> i64 {
-    analytics::median(sorted)
-}
-
-fn peak_hour(cells: &[FocusHeatCell]) -> Option<HourTotal> {
-    analytics::peak_hour(cells).map(|peak| HourTotal {
-        hour: peak.hour,
-        focused_seconds: peak.focused_seconds,
-    })
-}
-
-fn peak_weekday(cells: &[FocusHeatCell]) -> Option<WeekdayTotal> {
-    analytics::peak_weekday(cells).map(|peak| WeekdayTotal {
-        weekday: peak.weekday,
-        focused_seconds: peak.focused_seconds,
-    })
-}
-
-fn effective_app_count(rows: &[AppTotals], total_focused_seconds: i64) -> f64 {
-    analytics::effective_app_count(rows, total_focused_seconds)
-}
-
 fn signed_duration(seconds: i64) -> String {
     match seconds.cmp(&0) {
         std::cmp::Ordering::Equal => "No change".into(),
         std::cmp::Ordering::Greater => format!("{} more", format_duration(seconds)),
         std::cmp::Ordering::Less => format!("{} less", format_duration(seconds.abs())),
     }
-}
-
-fn format_duration(seconds: i64) -> String {
-    analytics::format_duration(seconds)
-}
-
-fn percent(value: f64) -> String {
-    analytics::percent(value)
-}
-
-fn ratio(value: i64, total: i64) -> f64 {
-    analytics::ratio(value, total)
 }
 
 fn most_fragmented_app(blocks: &[FocusBlock]) -> Option<FragmentedApp> {
@@ -1882,8 +1958,6 @@ mod tests {
                 .switch_count,
             Some(1)
         );
-        assert_eq!(analytics::app_switch_count(&intervals), 1);
-        assert_eq!(analytics::focus_block_stats(&intervals).count, 4);
     }
 
     #[test]

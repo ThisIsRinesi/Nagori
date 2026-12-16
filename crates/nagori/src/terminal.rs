@@ -87,7 +87,7 @@ pub fn canonical_app(name: &str) -> String {
     let value = name.trim();
     BROWSER_ALIASES
         .iter()
-        .find_map(|(alias, canonical)| (*alias == value).then_some((*canonical).to_string()))
+        .find_map(|(alias, canonical)| (*alias == value).then(|| (*canonical).to_string()))
         .unwrap_or_else(|| value.to_string())
 }
 
@@ -151,19 +151,10 @@ fn parse_proc_stat(contents: &str) -> Option<ProcInfo> {
     let left = contents.find('(')?;
     let right = contents.rfind(')')?;
     let comm = contents.get(left + 1..right)?.to_string();
-    let fields = contents
-        .get(right + 1..)?
-        .split_whitespace()
-        .collect::<Vec<_>>();
-    if fields.len() < 6 {
-        return None;
-    }
-
-    Some(ProcInfo {
-        comm,
-        ppid: fields.get(1)?.parse().ok()?,
-        tpgid: fields.get(5)?.parse().ok()?,
-    })
+    let mut fields = contents.get(right + 1..)?.split_whitespace();
+    let ppid = fields.nth(1)?.parse().ok()?;
+    let tpgid = fields.nth(3)?.parse().ok()?;
+    Some(ProcInfo { comm, ppid, tpgid })
 }
 
 fn is_descendant(mut pid: i64, root: i64, infos: &HashMap<i64, ProcInfo>) -> bool {

@@ -160,7 +160,6 @@ fn domain_display_name(host: &str) -> String {
 }
 
 fn strip_browser_suffixes(title: &str) -> String {
-    let mut value = title.to_string();
     for suffix in [
         "Zen Browser",
         "Mozilla Firefox",
@@ -171,15 +170,15 @@ fn strip_browser_suffixes(title: &str) -> String {
         "Microsoft Edge",
         "Discord",
     ] {
-        for separator in [" - ", " | ", " \u{2013} ", " \u{2014} "] {
-            let ending = format!("{separator}{suffix}");
-            if value.ends_with(&ending) {
-                value.truncate(value.len() - ending.len());
-                return value.trim().to_string();
+        if let Some(prefix) = title.strip_suffix(suffix) {
+            for separator in [" - ", " | ", " \u{2013} ", " \u{2014} "] {
+                if let Some(value) = prefix.strip_suffix(separator) {
+                    return value.trim().to_string();
+                }
             }
         }
     }
-    value
+    title.to_string()
 }
 
 fn trim_decorative_prefix(title: &str) -> String {

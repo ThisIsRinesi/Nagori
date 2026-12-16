@@ -54,11 +54,21 @@ fn buckets(start: NaiveDate, from: i64, to: i64, mut consume: impl FnMut(usize, 
         cursor = next;
     }
 }
-fn sum(bins: &[i64], day: usize, start: usize, width: usize) -> i64 {
-    let a = day * BINS + start;
-    let b = (a + width).min(bins.len());
-    bins[a..b].iter().sum()
+// One prefix pass replaces repeated window and whole-day scans during routine detection.
+fn prefix_sums(bins: &[i64]) -> Vec<i64> {
+    let mut sums = Vec::with_capacity(bins.len() + 1);
+    sums.push(0);
+    for &amount in bins {
+        sums.push(sums.last().copied().unwrap_or(0) + amount);
+    }
+    sums
 }
+fn window_sum(sums: &[i64], day: usize, start: usize, width: usize) -> i64 {
+    let a = day * BINS + start;
+    let b = (a + width).min(sums.len() - 1);
+    sums[b] - sums[a]
+}
+
 impl Calendar {
     pub fn new(end: NaiveDate, app: &Coverage, domain: &Coverage) -> Result<Self> {
         let start = end - Duration::days(DAYS as i64);
@@ -73,6 +83,9 @@ impl Calendar {
                 buckets(start, a.max(from), b.min(to), |i, s| bins[i] += s);
             }
         }
+        let elapsed_sums = prefix_sums(&elapsed);
+        let app_sums = prefix_sums(&app_bins);
+        let domain_sums = prefix_sums(&domain_bins);
         let mut windows = Vec::new();
         for width in [4, 8] {
             for slot in 0..BINS {
@@ -89,11 +102,11 @@ impl Calendar {
                     if b > SIZE || elapsed[a..b].contains(&0) {
                         continue;
                     }
-                    let length = sum(&elapsed, day, slot, width);
-                    if sum(&app_bins, day, slot, width) * 10 >= length * 9 {
+                    let length = window_sum(&elapsed_sums, day, slot, width);
+                    if window_sum(&app_sums, day, slot, width) * 10 >= length * 9 {
                         w.app |= 1 << day;
                     }
-                    if sum(&domain_bins, day, slot, width) * 10 >= length * 9 {
+                    if window_sum(&domain_sums, day, slot, width) * 10 >= length * 9 {
                         w.domain |= 1 << day;
                     }
                 }
@@ -225,6 +238,7 @@ fn typical_visit(visits: &[(usize, i64)], window: &Window, matching: u64) -> i64
 }
 
 /// A suggestion is based on observed visit starts, never merely on time spent open.
+#[cfg(test)]
 pub(crate) fn predict(
     calendar: &Calendar,
     kind: &str,
@@ -233,6 +247,33 @@ pub(crate) fn predict(
     visits: &[Visit],
     now: i64,
 ) -> Vec<Prediction> {
+    prediction_windows(calendar, kind, key, label, visits, now, true)
+}
+
+/// The same learned starts, displayed as a quiet outline of the rest of today.
+/// Training and window selection are identical to imminent predictions.
+#[cfg(test)]
+pub(crate) fn outlook(
+    calendar: &Calendar,
+    kind: &str,
+    key: &str,
+    label: &str,
+    visits: &[Visit],
+    now: i64,
+) -> Vec<Prediction> {
+    prediction_windows(calendar, kind, key, label, visits, now, false)
+}
+
+#[cfg(test)]
+fn prediction_windows(
+    calendar: &Calendar,
+    kind: &str,
+    key: &str,
+    label: &str,
+    visits: &[Visit],
+    now: i64,
+    imminent: bool,
+) -> Vec<Prediction> {
     let Some(local_now) = Local.timestamp_opt(now, 0).single() else {
         return Vec::new();
     };
@@ -240,6 +281,18 @@ pub(crate) fn predict(
     if today != calendar.end {
         return Vec::new();
     }
+    let Some(history) = prepare_starts(calendar, visits) else {
+        return Vec::new();
+    };
+    prediction_windows_prepared(calendar, kind, key, label, visits, now, imminent, &history)
+}
+
+struct StartHistory {
+    starts: Vec<Vec<i64>>,
+    daily_starts: Vec<usize>,
+}
+
+fn prepare_starts(calendar: &Calendar, visits: &[Visit]) -> Option<StartHistory> {
     let mut starts = vec![Vec::<i64>::new(); SIZE];
     for visit in visits {
         if !visit.known_start
@@ -264,8 +317,51 @@ pub(crate) fn predict(
         .map(|bins| bins.iter().map(Vec::len).sum())
         .collect();
     if daily_starts.iter().sum::<usize>() < 5 {
+        return None;
+    }
+    Some(StartHistory {
+        starts,
+        daily_starts,
+    })
+}
+
+pub(crate) fn outlook_and_predictions(
+    calendar: &Calendar,
+    kind: &str,
+    key: &str,
+    label: &str,
+    visits: &[Visit],
+    now: i64,
+) -> (Vec<Prediction>, Vec<Prediction>) {
+    let Some(history) = prepare_starts(calendar, visits) else {
+        return (Vec::new(), Vec::new());
+    };
+    (
+        prediction_windows_prepared(calendar, kind, key, label, visits, now, false, &history),
+        prediction_windows_prepared(calendar, kind, key, label, visits, now, true, &history),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prediction_windows_prepared(
+    calendar: &Calendar,
+    kind: &str,
+    key: &str,
+    label: &str,
+    visits: &[Visit],
+    now: i64,
+    imminent: bool,
+    history: &StartHistory,
+) -> Vec<Prediction> {
+    let Some(local_now) = Local.timestamp_opt(now, 0).single() else {
+        return Vec::new();
+    };
+    let today = local_now.date_naive();
+    if today != calendar.end {
         return Vec::new();
     }
+    let starts = &history.starts;
+    let daily_starts = &history.daily_starts;
     let mut candidates = Vec::new();
     // Only a one-hour window can justify an imminent start.
     for window in calendar.windows.iter().filter(|w| w.width == 4) {
@@ -275,9 +371,9 @@ pub(crate) fn predict(
             window.app
         };
         let start_minute = window.start as u32 * 15;
-        let anchor_day = if local_now.hour() == 0 && start_minute >= 23 * 60 {
+        let anchor_day = if imminent && local_now.hour() == 0 && start_minute >= 23 * 60 {
             today - Duration::days(1)
-        } else if local_now.hour() == 23 && start_minute < 60 {
+        } else if imminent && local_now.hour() == 23 && start_minute < 60 {
             today + Duration::days(1)
         } else {
             today
@@ -399,6 +495,9 @@ pub(crate) fn predict(
                 } else {
                     anchor_day
                 };
+                if !imminent && expected_day != today {
+                    continue;
+                }
                 let expected = expected_day
                     .and_hms_opt(middle / 60, middle % 60, 0)
                     .and_then(|naive| Local.from_local_datetime(&naive).single())
@@ -499,7 +598,7 @@ pub(crate) fn predict(
         .filter_map(|finding| {
             let end = finding.supporting.display_until?;
             let from = end - 5400;
-            if now < from
+            if (imminent && now < from)
                 || now >= end
                 || visits
                     .iter()
@@ -515,7 +614,11 @@ pub(crate) fn predict(
                     PredictionStrength::Established
                 },
                 generated_at: now,
-                display_from: from,
+                display_from: if imminent {
+                    from
+                } else {
+                    midnight(today).ok()?
+                },
                 display_until: end,
                 expected_start: finding.supporting.expected_start?,
                 finding,
@@ -564,10 +667,12 @@ pub(crate) fn detect(
     start_visits.sort_unstable_by_key(|(bin, _)| *bin);
     let mut candidates = Vec::new();
     for (basis, bins) in [("usage", &usage), ("visit-start", &starts)] {
+        let sums = prefix_sums(bins);
+        let daily_totals: [i64; DAYS] = std::array::from_fn(|day| window_sum(&sums, day, 0, BINS));
         for w in &calendar.windows {
             let eligible = if kind == "domain" { w.domain } else { w.app };
             let amounts = (0..DAYS)
-                .map(|d| sum(bins, d, w.start, w.width))
+                .map(|d| window_sum(&sums, d, w.start, w.width))
                 .collect::<Vec<_>>();
             let matches = amounts.iter().enumerate().fold(0u64, |mask, (d, s)| {
                 if *s >= 300 { mask | (1 << d) } else { mask }
@@ -593,7 +698,7 @@ pub(crate) fn detect(
                     // A time window must concentrate activity, rather than describe an all-day app arbitrarily.
                     let total: i64 = (0..DAYS)
                         .filter(|d| available & (1 << d) != 0)
-                        .map(|d| bins[d * BINS..(d + 1) * BINS].iter().sum::<i64>())
+                        .map(|d| daily_totals[d])
                         .sum();
                     let in_window: i64 = (0..DAYS)
                         .filter(|d| available & (1 << d) != 0)
@@ -867,7 +972,50 @@ pub(crate) fn humanize(insight: &mut Insight) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prefix_windows_match_direct_sums_across_days_and_cutoffs() {
+        let bins = (0..super::SIZE)
+            .map(|i| if i % 11 == 0 { 0 } else { (i % 7) as i64 * 900 })
+            .collect::<Vec<_>>();
+        let prefix = super::prefix_sums(&bins);
+        for day in 0..super::DAYS {
+            for start in 0..super::BINS {
+                for width in [4, 8, super::BINS] {
+                    let a = day * super::BINS + start;
+                    let b = (a + width).min(bins.len());
+                    assert_eq!(
+                        super::window_sum(&prefix, day, start, width),
+                        bins[a..b].iter().sum::<i64>()
+                    );
+                }
+            }
+        }
+    }
+
     use super::*;
+    #[test]
+    fn shared_prediction_history_preserves_each_midnight_anchor() {
+        for minute in [0, 30, 1140, 1410] {
+            let times: Vec<_> = (0..56).map(|day| (day, minute, 1800)).collect();
+            let (calendar, _, visits) = fixture(&times, None);
+            for now_minute in [0, 15, 1125, 1380, 1425] {
+                let now = midnight(calendar.end).unwrap() + now_minute * 60;
+                let (shared_outlook, shared_predictions) =
+                    outlook_and_predictions(&calendar, "app", "test", "Test", &visits, now);
+                assert_eq!(
+                    serde_json::to_value(shared_outlook).unwrap(),
+                    serde_json::to_value(outlook(&calendar, "app", "test", "Test", &visits, now))
+                        .unwrap()
+                );
+                assert_eq!(
+                    serde_json::to_value(shared_predictions).unwrap(),
+                    serde_json::to_value(predict(&calendar, "app", "test", "Test", &visits, now))
+                        .unwrap()
+                );
+            }
+        }
+    }
+
     fn fixture(
         times: &[(usize, u32, u32)],
         coverage: Option<Vec<(i64, i64)>>,
@@ -958,7 +1106,8 @@ mod tests {
     }
     #[test]
     fn recent_pattern_is_tentative_and_unobserved_days_do_not_count_as_misses() {
-        let end = Local::now().date_naive();
+        // Pin the cohort: a wall-clock weekday can legitimately select ten weekdays instead.
+        let end = NaiveDate::from_ymd_opt(2026, 10, 31).unwrap();
         let first = end - Duration::days(56);
         let today = midnight(end).unwrap();
         let observed = Coverage::new(vec![(midnight(end - Duration::days(14)).unwrap(), today)]);

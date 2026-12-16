@@ -1,158 +1,58 @@
 # Nagori
 
-Local app and website activity tracking for **Arch Linux, Hyprland, and Omarchy
-Quattro**. Open the bar widget to see where your time went, when you were active,
-and which habits keep showing up. No timers, accounts, or cloud service.
+Nagori turns your PC history into a record you can play. Drag across the grooves to jump between apps, roll the dice for a random moment, or watch the needle follow your day. The turntable is silent.
 
-![Day view: app breakdown and busiest-hours clock, activity timeline with background audio, and personal insights](assets/screenshots/widget-day.png)
+Press 1–6 to explore the same history in six ways. Connections maps switches, Mosaic compares time shares, and Rhythm shows when each app was active. Night Sky turns visits into constellations. Bloom grows a bouquet from your history, one petal per visit. Replay brings you back to the turntable.
 
-- Browse a day, week, month, year, or your full history.
-- Select an app or website to see its usage, visits, and patterns.
-- Click a calendar day or chart point to open that period. Your selection follows you.
-- Click an insight to see **How we know**, then return to the observations.
+## Run the Linux release
 
-<details>
-<summary>Week, month, and year views</summary>
+Download the **Linux x86-64 archive** and `SHA256SUMS` from [GitHub Releases](https://github.com/ThisIsRinesi/Nagori/releases/latest). The archive includes the desktop viewer, the compiled reporting CLI and the optional collector. It needs glibc 2.39 or newer, Python 3.10 or newer and PySide6 with Qt 6.8 or newer. On Arch Linux the Python bindings are packaged as `pyside6`. Adwaita Sans and Adwaita Mono are optional.
 
-![Week view: daily time, multitasking, activity browsing, and hourly patterns](assets/screenshots/widget-week.png)
+From the download directory, verify and unpack the archive, then open the viewer.
 
-![Month view: daily trends, calendar, and recurring habits](assets/screenshots/widget-month.png)
-
-![Year view: weekly trends, calendar weeks, and monthly totals](assets/screenshots/widget-year.png)
-
-</details>
-
-*Captured September 24, 2026, using real activity data, Rich graphs, Wide (4K),
-and Dynamic Island appearance.*
-
-## Install
-
-Requires a running Omarchy Quattro desktop, Git, jq, Cargo/Rust, and a C compiler.
-Run as your normal desktop user:
-
-```bash
-git clone https://github.com/ThisIsRinesi/Nagori.git
-cd Nagori
-./install.sh
+```sh
+sha256sum -c SHA256SUMS
+tar -xzf nagori-0.3.0-linux-x86_64.tar.gz
+cd nagori-0.3.0-linux-x86_64
+./nagori
 ```
 
-This installs the backend in `~/.cargo/bin`, starts the tracking service, and adds
-the widget to your bar. Tracking starts immediately.
+Keep the extracted directory together. The viewer opens an existing Nagori database in read-only mode. It works independently of Hyprland, Omarchy, Quickshell and desktop plugins. It never starts a collector. If you have no history yet, see [Record activity](#record-activity).
 
-For website breakdowns in Zen or Firefox:
+## Build from source
 
-```bash
-./install.sh --with-browser
+Run `./nagori` from the checkout. The launcher builds both Rust binaries with Cargo and opens the viewer. Building needs a current stable Rust toolchain and a C toolchain for bundled SQLite. Both launchers use `/usr/bin/python3` by default. Set `NAGORI_PYTHON` to the path of another interpreter with PySide6 if needed.
+
+## Explore your history
+
+Nagori follows local wallpaper colors when a supported palette is available. It falls back to its built-in colors automatically. Turn off **Use wallpaper colors** in the three-dot menu or launch with `--builtin-colors` to keep the original palette.
+
+Press **Z** or choose **Show Zen as websites** in the three-dot menu to see recorded Zen sites individually. This is off by default and lasts for the current session. Use `./nagori --zen-sites` to launch with sites visible.
+
+```sh
+./nagori --period week
+./nagori --view mosaic
+./nagori --view rhythm --period month
+./nagori --view night-sky
+./nagori --view bloom
+./nagori --view replay
+./nagori --reduce-motion
+./nagori --config /path/to/config.toml --database /path/to/nagori.db
 ```
 
-The signed Nagori extension is included and installed into supported Zen and Firefox profiles by `./install.sh --with-browser`. Restart the browser after installation.
+## Record activity
 
-**Marketplace setup:** A plugin clone installs the QML widget but does not build
-the required Rust tracker or start its user service. Install from a checkout
-with `./install.sh`; choose `--with-browser` for website activity. Marketplace
-maintainers should mark this listing as requiring manual setup.
+The separate Rust collector uses Hyprland's window events and `hyprctl`, Wayland idle notifications, logind and `loginctl`. Audio detection uses `pactl`. If a collector already maintains your history, open the viewer directly.
 
-## Use
+To start recording from the downloaded release in a Hyprland session, run `./bin/nagorid`. The collector **writes** to the selected database and can migrate its schema. Back up existing data before changing collectors. Browser domain capture defaults to on when a compatible source is available. See [Data and privacy](docs/USAGE.md#data-and-privacy) before starting.
 
-Click the bar widget to open the dashboard. Choose a period at the top; use the
-arrows for earlier periods and **Today / This week / This month** to return.
-Select **All activity** to clear an app or website selection.
+From a source checkout, use
 
-Keyboard: **Tab** to move between controls, **Enter/Space** to select, **/** to
-search, **R** to refresh, and **Escape** to clear the selection or close.
-
-CLI reports and JSON/CSV exports are also available:
-
-```bash
-nagori today
-nagori export-data --lens month --offset -1 --format csv --output ~/nagori-august
+```sh
+cargo build --locked --bins
+target/debug/nagorid
 ```
 
-**Settings → Tracking status** shows the latest tracker heartbeat and browser
-report, including idle, stopped, and stale states. It checks when Settings opens
-and every 30 seconds while visible. Browser silence can mean the browser is
-closed; it does not by itself diagnose a broken extension.
+Stop this foreground process with Ctrl+C. There is no installation step, system service or shell integration required by this checkout.
 
-## Dashboard appearance
-
-Open **Settings** in the dashboard to change its appearance. Choose **Narrow**,
-**Normal**, or **Wide (4K)** to save your preferred width. Wide places activity,
-rhythm charts, and insights in three columns; smaller screens automatically
-fall back to a layout that fits. **Rich graphs**
-adds curved trends, soft chart surfaces, gradient bars, and smoother entry and
-selection transitions. It is enabled by default; turn it off for the classic
-presentation. **Reduce motion** removes animated transitions and immediately
-settles any in-progress chart reveal. These preferences persist with the widget's
-other settings.
-
-Time spent leads the summary; multitasked time is shown as a secondary duration
-and share of focused time. Without insights, the layout places activity browsing
-beside the rhythm charts. Hover or use arrow keys to inspect chart values;
-trend selection survives refreshes and resets when changing periods.
-
-Curves pass through the recorded values without overshooting them. The
-multitasking overlay stays below focused time, and keyboard/hover readouts show
-exact durations. Chart entry uses opacity and scale transforms, without
-repainting canvas charts every animation frame.
-
-## Optional Dynamic Island appearance
-
-Enable **Dynamic Island appearance** in the Nagori widget settings. The black
-dashboard expands inside the central notch when the optional Notchbar integration
-is installed; other bars use a separate black panel. The full dashboard is
-retained in both presentations. Disable the toggle to restore the standard appearance. The
-`reduceMotion` widget setting disables the expansion animation.
-
-The integration patch is `packaging/omarchy/notchbar-integration.patch`. It adds
-a shared-content host to the user-owned `gustavo.notchbar` plugin's `Bar.qml`
-and `CenterIsland.qml`; it is not applied by the standard installer.
-Notchbar updates may require reapplying or adapting the patch. The appearance
-falls back to the standalone panel if the shared-content API is unavailable.
-
-## Privacy
-
-Nagori counts foreground app use. Idle, locked, sleep, and unrecorded time are
-excluded; active audio can keep a media session counted. Records stay in a local
-SQLite database. Window titles are off by default. The optional browser extension
-reports domains, not full URLs or page contents.
-
-See [usage and configuration](docs/USAGE.md) for counting rules, privacy options,
-exports, and deleting old records.
-
-## Update or uninstall
-
-Update the backend and widget together from your checkout:
-
-```bash
-git pull
-./install.sh
-```
-
-Remove both, including the optional browser integration:
-
-```bash
-./uninstall.sh
-```
-
-Your recorded activity and configuration are kept. See [installation details](docs/USAGE.md#installation-and-removal)
-for plugin backups and existing Git-managed installs.
-
-[MIT license](LICENSE)
-
-## Development checks
-
-Run `packaging/dev/check.sh` for formatting, shell syntax, QML/JavaScript checks,
-isolated installer tests, Rust tests, Clippy, and a locked release build. The
-same command runs on pushes and pull requests in GitHub Actions. See
-[check setup and dependencies](docs/CHECKS.md).
-
-Installer file ownership: the user service and optional browser integration use
-SHA-256 and mode receipts under `${XDG_STATE_HOME:-~/.local/state}/nagori/install-ownership`.
-Installation backs up existing untracked or changed targets beside the original
-as `filename.bak.<timestamp>`, following Omarchy’s config refresh convention
-(with numbered suffixes for collisions), then installs the new version. This also
-handles older installations without receipts. Backups are kept during uninstall.
-Writes use temporary files and atomic replacement. Uninstall preserves
-modified files, symlinks, and untracked browser storage contents. Keep the receipts
-until uninstall is complete. Python 3 is required by these installers.
-The user service runs `%h/.cargo/bin/nagorid` directly.
+See the [usage guide](docs/USAGE.md) for controls, privacy and counting rules. The [documentation index](https://github.com/ThisIsRinesi/Nagori/blob/main/docs/README.md) covers checks and design review.

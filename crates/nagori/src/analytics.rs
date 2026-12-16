@@ -1,4 +1,4 @@
-use crate::storage::{AppTotals, DayTotals, FocusHeatCell, TimelineInterval};
+use crate::storage::{AppTotals, FocusHeatCell};
 
 pub const DEEP_BLOCK_SECONDS: i64 = 25 * 60;
 
@@ -12,17 +12,6 @@ pub struct HourTotal {
 pub struct WeekdayTotal {
     pub weekday: u32,
     pub focused_seconds: i64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct FocusBlockStats {
-    pub count: usize,
-    pub total_seconds: i64,
-    pub average_seconds: i64,
-    pub median_seconds: i64,
-    pub longest_seconds: i64,
-    pub deep_count: usize,
-    pub deep_seconds: i64,
 }
 
 pub fn format_duration(seconds: i64) -> String {
@@ -60,14 +49,6 @@ pub fn ratio(value: i64, total: i64) -> f64 {
     }
 }
 
-pub fn average(total: i64, count: usize) -> i64 {
-    if count == 0 {
-        0
-    } else {
-        total.max(0) / count as i64
-    }
-}
-
 pub fn median(sorted: &[i64]) -> i64 {
     if sorted.is_empty() {
         return 0;
@@ -78,81 +59,6 @@ pub fn median(sorted: &[i64]) -> i64 {
     } else {
         sorted[mid]
     }
-}
-
-pub fn active_day_count(days: &[DayTotals]) -> usize {
-    days.iter().filter(|day| day.focused_seconds > 0).count()
-}
-
-pub fn longest_active_streak(days: &[DayTotals]) -> usize {
-    let mut current = 0;
-    let mut best = 0;
-    for day in days {
-        if day.focused_seconds > 0 {
-            current += 1;
-            best = best.max(current);
-        } else {
-            current = 0;
-        }
-    }
-    best
-}
-
-pub fn app_switch_count(intervals: &[TimelineInterval]) -> usize {
-    intervals
-        .windows(2)
-        .filter(|pair| {
-            pair[0].app_class != pair[1].app_class && pair[0].ended_at == pair[1].started_at
-        })
-        .count()
-}
-
-pub fn focus_block_stats(intervals: &[TimelineInterval]) -> FocusBlockStats {
-    let mut durations = focus_block_durations(intervals);
-    let count = durations.len();
-    let total_seconds = durations.iter().sum::<i64>();
-    durations.sort_unstable();
-    let average_seconds = average(total_seconds, count);
-    let median_seconds = median(&durations);
-    let longest_seconds = durations.last().copied().unwrap_or_default();
-    let deep_count = durations
-        .iter()
-        .filter(|seconds| **seconds >= DEEP_BLOCK_SECONDS)
-        .count();
-    let deep_seconds = durations
-        .iter()
-        .filter(|seconds| **seconds >= DEEP_BLOCK_SECONDS)
-        .sum::<i64>();
-
-    FocusBlockStats {
-        count,
-        total_seconds,
-        average_seconds,
-        median_seconds,
-        longest_seconds,
-        deep_count,
-        deep_seconds,
-    }
-}
-
-pub fn focus_block_durations(intervals: &[TimelineInterval]) -> Vec<i64> {
-    let mut durations: Vec<i64> = Vec::new();
-    let mut previous: Option<&TimelineInterval> = None;
-    for interval in intervals {
-        let seconds = (interval.ended_at - interval.started_at).max(0);
-        if seconds == 0 {
-            continue;
-        }
-        if previous
-            .is_some_and(|p| p.app_class == interval.app_class && p.ended_at == interval.started_at)
-        {
-            *durations.last_mut().unwrap() += seconds;
-        } else {
-            durations.push(seconds);
-        }
-        previous = Some(interval);
-    }
-    durations
 }
 
 pub fn hour_totals(cells: &[FocusHeatCell]) -> Vec<(u32, i64)> {

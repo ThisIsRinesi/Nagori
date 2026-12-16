@@ -1,7 +1,12 @@
 use anyhow::{Context, Result, anyhow};
 use futures_util::StreamExt;
-use serde::Deserialize;
-use std::{env, path::PathBuf, thread};
+use std::{
+    env,
+    net::Shutdown,
+    os::unix::net::UnixStream,
+    sync::{Arc, Mutex},
+    thread,
+};
 use tokio::{
     process::Command,
     sync::mpsc,
@@ -23,7 +28,6 @@ pub struct SessionStatus {
     pub idle: bool,
     pub idle_since_unix: Option<i64>,
     pub locked: bool,
-    pub stay_awake: bool,
     pub audio_playing: bool,
     pub audio_sources: Vec<AudioSource>,
     pub source: &'static str,
@@ -56,6 +60,49 @@ pub struct SleepEventMonitor {
 
 pub struct IdleEventMonitor {
     receiver: mpsc::UnboundedReceiver<IdleEvent>,
+    worker: IdleWorker,
+}
+
+#[derive(Default)]
+struct IdleCancellation {
+    cancelled: bool,
+    socket: Option<UnixStream>,
+}
+
+struct IdleWorker {
+    cancellation: Arc<Mutex<IdleCancellation>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl IdleWorker {
+    fn cancel(&self) {
+        let mut state = self.cancellation.lock().unwrap_or_else(|e| e.into_inner());
+        state.cancelled = true;
+        if let Some(socket) = &state.socket {
+            // Shut down the shared socket, waking registry/roundtrip/dispatch reads.
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    async fn stop(&mut self) {
+        self.cancel();
+        if let Some(handle) = self.handle.take() {
+            let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+        }
+    }
+}
+
+impl Drop for IdleWorker {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(handle) = self.handle.take() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(move || handle.join());
+            } else {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 impl Default for SessionStatus {
@@ -64,7 +111,6 @@ impl Default for SessionStatus {
             idle: false,
             idle_since_unix: None,
             locked: false,
-            stay_awake: false,
             audio_playing: false,
             audio_sources: Vec::new(),
             source: "default",
@@ -158,14 +204,41 @@ impl SleepEventMonitor {
 
 impl IdleEventMonitor {
     pub async fn connect(timeout_seconds: u64) -> Result<Self> {
+        Self::connect_with(timeout_seconds, Duration::from_secs(2), || {
+            WaylandConnection::connect_to_env().context("failed to connect to Wayland display")
+        })
+        .await
+    }
+
+    async fn connect_with(
+        timeout_seconds: u64,
+        startup_timeout: Duration,
+        connect: impl FnOnce() -> Result<WaylandConnection> + Send + 'static,
+    ) -> Result<Self> {
         let timeout_seconds = timeout_seconds.max(30);
         let (sender, receiver) = mpsc::unbounded_channel();
-        let (ready_sender, ready_receiver) = std::sync::mpsc::sync_channel(1);
-
-        thread::Builder::new()
+        let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
+        let cancellation = Arc::new(Mutex::new(IdleCancellation::default()));
+        let worker_cancellation = cancellation.clone();
+        let handle = thread::Builder::new()
             .name("nagori-wayland-idle".to_string())
             .spawn(move || {
-                let result = init_wayland_idle_monitor(timeout_seconds, sender);
+                let result = (|| {
+                    let connection = connect()?;
+                    let socket =
+                        UnixStream::from(connection.backend().poll_fd().try_clone_to_owned()?);
+                    {
+                        let mut state = worker_cancellation
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if state.cancelled {
+                            let _ = socket.shutdown(Shutdown::Both);
+                            anyhow::bail!("Wayland idle startup cancelled");
+                        }
+                        state.socket = Some(socket);
+                    }
+                    init_wayland_idle_monitor(connection, timeout_seconds, sender)
+                })();
                 match result {
                     Ok((mut event_queue, mut state)) => {
                         let _ = ready_sender.send(Ok(()));
@@ -179,18 +252,28 @@ impl IdleEventMonitor {
                 }
             })
             .context("failed to spawn Wayland idle monitor")?;
-
-        tokio::task::spawn_blocking(move || ready_receiver.recv_timeout(Duration::from_secs(2)))
+        let mut worker = IdleWorker {
+            cancellation,
+            handle: Some(handle),
+        };
+        let ready = timeout(startup_timeout, ready_receiver)
             .await
-            .context("Wayland idle monitor startup wait failed")?
-            .context("Wayland idle monitor did not initialize")?
-            .context("failed to initialize Wayland idle monitor")?;
-
-        Ok(Self { receiver })
+            .context("Wayland idle monitor did not initialize")
+            .and_then(|result| result.context("Wayland idle monitor startup wait failed"))
+            .and_then(|result| result.context("failed to initialize Wayland idle monitor"));
+        if let Err(error) = ready {
+            worker.stop().await;
+            return Err(error);
+        }
+        Ok(Self { receiver, worker })
     }
 
     pub async fn next_event(&mut self) -> Result<Option<IdleEvent>> {
-        Ok(self.receiver.recv().await)
+        let event = self.receiver.recv().await;
+        if event.is_none() {
+            self.worker.stop().await;
+        }
+        Ok(event)
     }
 }
 
@@ -204,11 +287,10 @@ struct WaylandIdleState {
 }
 
 fn init_wayland_idle_monitor(
+    connection: WaylandConnection,
     timeout_seconds: u64,
     sender: mpsc::UnboundedSender<IdleEvent>,
 ) -> Result<(EventQueue<WaylandIdleState>, WaylandIdleState)> {
-    let connection =
-        WaylandConnection::connect_to_env().context("failed to connect to Wayland display")?;
     let (globals, mut event_queue) = registry_queue_init::<WaylandIdleState>(&connection)
         .context("failed to read Wayland globals")?;
     let queue_handle = event_queue.handle();
@@ -324,64 +406,24 @@ async fn take_sleep_delay_inhibitor(proxy: &Proxy<'_>) -> Result<OwnedFd> {
 }
 
 pub async fn status() -> Result<SessionStatus> {
-    match omarchy_status().await {
-        Ok(status) => Ok(status),
-        Err(omarchy_error) => match loginctl_status().await {
-            Ok(status) => Ok(status),
-            Err(loginctl_error) => Err(anyhow!(
-                "omarchy idle status failed: {omarchy_error:#}; loginctl fallback failed: {loginctl_error:#}"
-            )),
-        },
-    }
-}
-
-async fn omarchy_status() -> Result<SessionStatus> {
-    let idle_output = command_output("omarchy-shell", &["idle", "status"]).await?;
-    let idle = parse_omarchy_idle_status(&idle_output)?;
-    let locked = match omarchy_locked().await {
-        Ok(locked) => locked,
-        Err(error) => {
-            tracing::debug!("omarchy lock status unavailable; assuming unlocked: {error:#}");
-            false
-        }
-    };
-    let audio_sources = audio_sources_with_fallback().await;
-
-    Ok(SessionStatus {
-        idle: idle.idle || idle.in_idle_cycle || idle.screensaver_started,
-        idle_since_unix: None,
-        locked,
-        stay_awake: idle.stay_awake,
-        audio_playing: !audio_sources.is_empty(),
-        audio_sources,
-        source: "omarchy-shell",
-    })
-}
-
-async fn omarchy_locked() -> Result<bool> {
-    let output = command_output("omarchy-shell", &["lock", "isLocked"]).await?;
-    Ok(matches!(output.trim(), "true" | "yes" | "1"))
-}
-
-async fn loginctl_status() -> Result<SessionStatus> {
-    let session_id = env::var("XDG_SESSION_ID").context("XDG_SESSION_ID is not set")?;
-    let output = command_output(
-        "loginctl",
-        &[
-            "show-session",
-            &session_id,
-            "-p",
-            "IdleHint",
-            "-p",
-            "LockedHint",
-            "-p",
-            "IdleSinceHint",
-        ],
-    )
-    .await?;
-    let mut status = parse_loginctl_status(&output);
-    status.stay_awake = stay_awake_state_path().is_file();
-    status.audio_sources = audio_sources_with_fallback().await;
+    // A user service may lack the compositor session's environment.
+    let session_id = env::var("XDG_SESSION_ID").unwrap_or_else(|_| "auto".into());
+    let properties = [
+        "show-session",
+        &session_id,
+        "-p",
+        "IdleHint",
+        "-p",
+        "LockedHint",
+        "-p",
+        "IdleSinceHint",
+    ];
+    let (output, audio) = tokio::join!(
+        command_output("loginctl", &properties),
+        audio_sources_with_fallback()
+    );
+    let mut status = parse_loginctl_status(&output?);
+    status.audio_sources = audio;
     status.audio_playing = !status.audio_sources.is_empty();
     Ok(status)
 }
@@ -413,9 +455,12 @@ fn parse_audio_sources(output: &str) -> Result<Vec<AudioSource>> {
             continue;
         }
         let properties = &input["properties"];
-        // Virtual mixer routes are permanent sink inputs, not playback apps.
-        if matches!(properties["node.virtual"].as_str(), Some("true"))
-            || properties["node.virtual"].as_bool() == Some(true)
+        // Mixer routes and loopbacks remain uncorked even when no app is
+        // playing. They are transport infrastructure, not listening activity.
+        if properties["node.virtual"].as_bool() == Some(true)
+            || properties["node.virtual"].as_str() == Some("true")
+            || properties["node.passive"].as_bool() == Some(true)
+            || properties["node.passive"].as_str() == Some("true")
         {
             continue;
         }
@@ -502,37 +547,61 @@ fn parse_logind_usec_epoch(value: &str) -> Option<i64> {
     i64::try_from(usec / 1_000_000).ok()
 }
 
-fn parse_omarchy_idle_status(output: &str) -> Result<OmarchyIdleStatus> {
-    serde_json::from_str(output).context("failed to parse omarchy-shell idle status JSON")
-}
-
-fn stay_awake_state_path() -> PathBuf {
-    dirs::state_dir()
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
-        .join("omarchy")
-        .join("indicators")
-        .join("stay-awake")
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OmarchyIdleStatus {
-    #[serde(default)]
-    stay_awake: bool,
-    #[serde(default)]
-    idle: bool,
-    #[serde(default)]
-    in_idle_cycle: bool,
-    #[serde(default)]
-    screensaver_started: bool,
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        SessionStatus, SleepEvent, parse_audio_sources, parse_loginctl_status,
-        parse_omarchy_idle_status,
-    };
+    use super::{SessionStatus, SleepEvent, parse_audio_sources, parse_loginctl_status};
+
+    #[tokio::test]
+    async fn stalled_wayland_startup_is_cancelled_and_joined_before_retry() {
+        use std::io::Read;
+        for _ in 0..8 {
+            let (client, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+                .unwrap();
+            let started = std::time::Instant::now();
+            let result = super::IdleEventMonitor::connect_with(
+                30,
+                std::time::Duration::from_millis(30),
+                move || Ok(wayland_client::Connection::from_socket(client)?),
+            )
+            .await;
+            assert!(result.is_err());
+            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+            // EOF proves the startup connection is gone, rather than left behind
+            // blocked in a roundtrip while the next retry starts.
+            let mut requests = Vec::new();
+            peer.read_to_end(&mut requests).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_idle_monitor_wakes_blocked_worker() {
+        use std::io::Read;
+        let (mut client, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let socket = client.try_clone().unwrap();
+        let (finished, done) = tokio::sync::oneshot::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = client.read(&mut [0; 8]);
+            let _ = finished.send(());
+        });
+        let cancellation = std::sync::Arc::new(std::sync::Mutex::new(super::IdleCancellation {
+            cancelled: false,
+            socket: Some(socket),
+        }));
+        let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let monitor = super::IdleEventMonitor {
+            receiver,
+            worker: super::IdleWorker {
+                cancellation,
+                handle: Some(handle),
+            },
+        };
+        drop(monitor);
+        tokio::time::timeout(std::time::Duration::from_secs(1), done)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn parses_loginctl_session_status() {
@@ -542,7 +611,6 @@ mod tests {
                 idle: true,
                 idle_since_unix: None,
                 locked: false,
-                stay_awake: false,
                 audio_playing: false,
                 audio_sources: Vec::new(),
                 source: "loginctl",
@@ -557,23 +625,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_omarchy_idle_cycle_status() {
-        let status = parse_omarchy_idle_status(
-            r#"{"stayAwake":false,"idle":false,"inIdleCycle":true,"screensaverStarted":false}"#,
-        )
-        .unwrap();
-
-        assert!(status.in_idle_cycle);
-        assert!(!status.stay_awake);
-    }
-
-    #[test]
     fn pause_policy_is_configurable() {
         let status = SessionStatus {
             idle: true,
             idle_since_unix: None,
             locked: false,
-            stay_awake: false,
             audio_playing: false,
             audio_sources: Vec::new(),
             source: "test",
@@ -588,7 +644,6 @@ mod tests {
             idle: true,
             idle_since_unix: None,
             locked: false,
-            stay_awake: false,
             audio_playing: true,
             audio_sources: Vec::new(),
             source: "test",
@@ -610,6 +665,21 @@ mod tests {
         ]"#).unwrap();
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].app_class, "zen");
+        assert_eq!(sources[0].pid, Some(42));
+    }
+
+    #[test]
+    fn audio_sources_exclude_always_running_mixer_routes() {
+        let sources = parse_audio_sources(r#"[
+            {"corked":false,"mute":false,"properties":{"node.virtual":"true","node.passive":"true","media.name":"OpenXLR_ch_sfx output"}},
+            {"corked":false,"mute":false,"properties":{"node.virtual":true,"application.name":"Mixer"}},
+            {"corked":false,"mute":false,"properties":{"node.passive":"true","application.name":"Loopback"}},
+            {"corked":false,"mute":false,"properties":{"media.name":"Playback"}},
+            {"corked":false,"mute":false,"properties":{"application.name":""}},
+            {"corked":false,"mute":false,"properties":{"application.process.binary":"spotify","application.process.id":"42"}}
+        ]"#).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].app_class, "spotify");
         assert_eq!(sources[0].pid, Some(42));
     }
 

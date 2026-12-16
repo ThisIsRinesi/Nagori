@@ -3,7 +3,9 @@ use anyhow::{Context, Result};
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::Serialize;
+mod focus_policy;
 mod tracking_status;
+pub use focus_policy::{EVENT_FOCUS_POLICY, FocusPolicySummary};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
@@ -96,19 +98,6 @@ pub struct SystemTimelineInterval {
     pub source: Option<String>,
     pub started_at: i64,
     pub ended_at: i64,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct StorageStatus {
-    pub interval_count: i64,
-    pub last_event_at: Option<i64>,
-    pub focused_active: i64,
-    pub open_active: i64,
-    pub idle_active: i64,
-    pub locked_active: i64,
-    pub sleep_active: i64,
-    pub daemon_active: i64,
-    pub last_heartbeat_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -341,6 +330,7 @@ pub struct Storage {
     path: PathBuf,
     exclusive_lock: Option<fs::File>,
     tracking: bool,
+    focus_policy_version: Option<&'static str>,
 }
 
 // Keep the sidecar in place: unlinking a held lock would let another process
@@ -433,15 +423,41 @@ const MIGRATIONS: &[Migration] = &[
         description: "record background audio and audible browser domains",
         up: crate::multitasking::migrate,
     },
+    Migration {
+        version: 12,
+        description: "seed browser update watermarks from historical intervals",
+        up: migrate_0012_browser_watermarks,
+    },
+    Migration {
+        version: 13,
+        description: "record foreground collection policy on future intervals",
+        up: focus_policy::migrate,
+    },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageOpenMode {
     ReadWriteMigrate,
+    /// Native ingestion needs migrations, but no analytics TEMP views.
+    ReadWriteIngest,
     ReadOnly,
 }
 
 impl Storage {
+    /// Build a synchronous report from one SQLite snapshot and one wall clock.
+    /// Nested report builders share the outer transaction. Output I/O belongs
+    /// after this method returns, so it cannot retain a WAL snapshot.
+    pub fn read_snapshot<T>(&self, build: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _time = clock::ReportTime::pin();
+        if !self.conn.is_autocommit() {
+            return build();
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let value = build()?;
+        tx.commit()?;
+        Ok(value)
+    }
+
     pub fn open(explicit_path: Option<&Path>, _config: &Config) -> Result<Self> {
         Self::open_with_mode(explicit_path, _config, StorageOpenMode::ReadWriteMigrate)
     }
@@ -529,7 +545,13 @@ impl Storage {
                 path,
                 exclusive_lock: None,
                 tracking: false,
+                focus_policy_version: None,
             };
+            if crate::analysis_control::enabled() {
+                storage
+                    .conn
+                    .progress_handler(10000, Some(crate::analysis_control::cancelled))?;
+            }
             storage.validate_schema()?;
             storage.prepare_report_views(_config)?;
             return Ok(storage);
@@ -569,19 +591,28 @@ impl Storage {
             path,
             exclusive_lock: None,
             tracking: false,
+            focus_policy_version: None,
         };
         storage.migrate()?;
-        storage.prepare_report_views(_config)?;
+        if mode != StorageOpenMode::ReadWriteIngest {
+            storage.prepare_report_views(_config)?;
+        }
         Ok(storage)
     }
 
     fn prepare_report_views(&self, config: &Config) -> Result<()> {
         // TEMP views work on read-only connections and never change stored telemetry.
         let grace = config.tracking.heartbeat_seconds.max(15).saturating_mul(3);
+        self.conn.create_scalar_function(
+            "nagori_now",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            |_| Ok(clock::unix_now()),
+        )?;
         self.conn.execute_batch(&format!("
             CREATE TEMP VIEW report_live_end AS
             SELECT CASE WHEN stopped_at IS NOT NULL THEN stopped_at
-                        WHEN last_heartbeat_at < unixepoch() - {grace} THEN last_heartbeat_at
+                        WHEN last_heartbeat_at < nagori_now() - {grace} THEN last_heartbeat_at
                         ELSE NULL END AS ended_at
             FROM daemon_runs ORDER BY id DESC LIMIT 1;
             CREATE TEMP VIEW report_intervals AS
@@ -608,6 +639,16 @@ impl Storage {
 
     /// Union of known observation windows, excluding explicitly unobserved gaps.
     pub fn observation_windows(&self, start: i64, end: i64) -> Result<Vec<(i64, i64)>> {
+        self.observation_windows_with_timeline(start, end, None)
+    }
+
+    /// Reuse an already bounded timeline from the same snapshot when available.
+    pub(crate) fn observation_windows_with_timeline(
+        &self,
+        start: i64,
+        end: i64,
+        timeline: Option<&[TimelineInterval]>,
+    ) -> Result<Vec<(i64, i64)>> {
         if end <= start {
             return Ok(Vec::new());
         }
@@ -616,13 +657,18 @@ impl Storage {
                 CASE WHEN id = (SELECT MAX(id) FROM daemon_runs)
                      THEN (SELECT ended_at FROM report_live_end) ELSE last_heartbeat_at END) AS ended_at
             FROM daemon_runs
-            UNION ALL SELECT started_at, ended_at FROM report_intervals
+            UNION ALL SELECT started_at, ended_at FROM report_intervals WHERE ?3
             UNION ALL SELECT started_at, ended_at FROM report_sessions
             UNION ALL SELECT started_at, ended_at FROM unobserved_intervals WHERE kind = 'sleep'
         ) WHERE started_at < ?2 AND COALESCE(ended_at, ?2) > ?1")?;
-        let spans = stmt
-            .query_map(params![start, end], |r| Ok((r.get(0)?, r.get(1)?)))?
+        let mut spans = stmt
+            .query_map(params![start, end, timeline.is_none()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<(i64, i64)>>>()?;
+        if let Some(intervals) = timeline {
+            spans.extend(intervals.iter().map(|i| (i.started_at, i.ended_at)));
+        }
         let spans = merge_windows(spans);
         let mut gaps = self.conn.prepare(
             "SELECT started_at, COALESCE(ended_at, ?2) FROM unobserved_intervals
@@ -660,11 +706,6 @@ impl Storage {
         &self.path
     }
 
-    pub fn healthcheck(&self) -> Result<()> {
-        self.conn.execute_batch("SELECT 1;")?;
-        Ok(())
-    }
-
     pub fn start_interval(
         &self,
         kind: IntervalKind,
@@ -693,8 +734,8 @@ impl Storage {
         started_at: i64,
     ) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO intervals (kind, app_class, window_address, title, workspace, monitor, started_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO intervals (kind, app_class, window_address, title, workspace, monitor, started_at, focus_policy_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 kind.as_str(),
                 app_class,
@@ -702,10 +743,32 @@ impl Storage {
                 metadata.title,
                 metadata.workspace,
                 metadata.monitor,
-                started_at
+                started_at,
+                if kind == IntervalKind::Focused { self.focus_policy_version } else { None }
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Commit an observed focus change atomically, preserving the old interval
+    /// and tracker state if inserting the replacement fails.
+    pub(crate) fn replace_focused_interval(
+        &self,
+        previous_id: Option<i64>,
+        target: Option<(&str, IntervalMetadata<'_>)>,
+        at: i64,
+    ) -> Result<Option<i64>> {
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(id) = previous_id {
+            self.close_interval(id, at)?;
+        }
+        let id = target
+            .map(|(app, metadata)| {
+                self.start_interval_with_metadata(IntervalKind::Focused, app, metadata, at)
+            })
+            .transpose()?;
+        tx.commit()?;
+        Ok(id)
     }
 
     pub fn close_interval(&self, id: i64, ended_at: i64) -> Result<()> {
@@ -716,14 +779,6 @@ impl Storage {
             params![ended_at, id],
         )?;
         ensure_row_was_closeable(&self.conn, "intervals", id, updated)?;
-        Ok(())
-    }
-
-    pub fn close_open_intervals(&self, ended_at: i64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE intervals SET ended_at = MAX(started_at, ?1) WHERE ended_at IS NULL",
-            params![ended_at],
-        )?;
         Ok(())
     }
 
@@ -749,14 +804,6 @@ impl Storage {
             params![ended_at, id],
         )?;
         ensure_row_was_closeable(&self.conn, "session_intervals", id, updated)?;
-        Ok(())
-    }
-
-    pub fn close_session_intervals(&self, ended_at: i64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE session_intervals SET ended_at = MAX(started_at, ?1) WHERE ended_at IS NULL",
-            params![ended_at],
-        )?;
         Ok(())
     }
 
@@ -816,9 +863,9 @@ impl Storage {
             pause_id = Some(tx.last_insert_rowid());
         } else if let Some((app_class, metadata)) = transition.resume_focus {
             tx.execute(
-                "INSERT INTO intervals (kind, app_class, window_address, title, workspace, monitor, started_at)
-                 VALUES ('focused', ?1, ?2, ?3, ?4, ?5, ?6)",
-                params![app_class, metadata.window_address, metadata.title, metadata.workspace, metadata.monitor, at],
+                "INSERT INTO intervals (kind, app_class, window_address, title, workspace, monitor, started_at, focus_policy_version)
+                 VALUES ('focused', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![app_class, metadata.window_address, metadata.title, metadata.workspace, metadata.monitor, at, self.focus_policy_version],
             )?;
             focus_id = Some(tx.last_insert_rowid());
         }
@@ -827,6 +874,14 @@ impl Storage {
     }
 
     pub fn begin_observation_gap(&mut self, boundary: i64) -> Result<i64> {
+        self.begin_observation_gap_from(boundary, "hyprland-disconnect")
+    }
+
+    pub(crate) fn begin_observation_gap_from(
+        &mut self,
+        boundary: i64,
+        source: &str,
+    ) -> Result<i64> {
         let tx = self.conn.transaction()?;
         close_unclosed_observed_intervals_tx(&tx, boundary)?;
         // Persist the last confirmed observation, not the later disconnect time.
@@ -835,8 +890,8 @@ impl Storage {
             [boundary],
         )?;
         tx.execute(
-            "INSERT INTO unobserved_intervals (kind, source, started_at) VALUES ('unobserved', 'hyprland-disconnect', ?1)",
-            [boundary],
+            "INSERT INTO unobserved_intervals (kind, source, started_at) VALUES ('unobserved', ?1, ?2)",
+            params![source, boundary],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -894,9 +949,13 @@ impl Storage {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
-        let latest: Option<i64> = tx.query_row("SELECT MAX(COALESCE(last_confirmed_at, started_at))
-            FROM (SELECT last_confirmed_at, started_at FROM browser_domain_intervals WHERE app_class = ?1
-                  UNION ALL SELECT updated_at, updated_at FROM browser_activity_state WHERE app_class = ?1)", [app_class], |r| r.get(0))?;
+        let latest: Option<i64> = tx
+            .query_row(
+                "SELECT updated_at FROM browser_activity_state WHERE app_class = ?1",
+                [app_class],
+                |r| r.get(0),
+            )
+            .optional()?;
         if latest.is_some_and(|last| at < last) {
             return Ok(());
         }
@@ -1169,26 +1228,6 @@ impl Storage {
         )
     }
 
-    pub fn totals_for_month(&self) -> Result<Vec<AppTotals>> {
-        let now = clock::local_now();
-        let start = Local
-            .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
-            .single()
-            .context("failed to compute local month start")?
-            .timestamp();
-        self.totals_between(start, now.timestamp())
-    }
-
-    pub fn totals_for_year(&self) -> Result<Vec<AppTotals>> {
-        let now = clock::local_now();
-        let start = Local
-            .with_ymd_and_hms(now.year(), 1, 1, 0, 0, 0)
-            .single()
-            .context("failed to compute local year start")?
-            .timestamp();
-        self.totals_between(start, now.timestamp())
-    }
-
     pub fn totals_all_time(&self) -> Result<Vec<AppTotals>> {
         let now = clock::local_now().timestamp();
         let start: i64 = self
@@ -1367,9 +1406,9 @@ impl Storage {
         for (index, window) in boundaries.windows(2).enumerate() {
             let elapsed = query_end.min(window[1]) - window[0];
             output[index].elapsed_seconds = elapsed.max(0);
-            output[index].observed_seconds = observations
+            let first = observations.partition_point(|(_, b)| *b <= window[0]);
+            output[index].observed_seconds = observations[first..]
                 .iter()
-                .skip_while(|(_, b)| *b <= window[0])
                 .take_while(|(a, _)| *a < window[1])
                 .map(|(a, b)| (query_end.min(window[1]).min(*b) - window[0].max(*a)).max(0))
                 .sum();
@@ -1379,131 +1418,6 @@ impl Storage {
         }
 
         Ok(output)
-    }
-
-    pub fn timeline_for_today(&self) -> Result<Vec<TimelineInterval>> {
-        let now = clock::local_now();
-        let start = Local
-            .with_ymd_and_hms(now.year(), now.month(), now.day(), 0, 0, 0)
-            .single()
-            .context("failed to compute local day start")?
-            .timestamp();
-        self.timeline_between(start, now.timestamp())
-    }
-
-    pub fn usage_status(&self) -> Result<StorageStatus> {
-        let mut status = self
-            .conn
-            .query_row(
-                "
-                SELECT
-                    COUNT(*),
-                    MAX(COALESCE(ended_at, started_at)),
-                    SUM(CASE WHEN ended_at IS NULL AND kind = 'focused' THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN ended_at IS NULL AND kind = 'open' THEN 1 ELSE 0 END)
-                FROM intervals
-                ",
-                [],
-                |row| {
-                    Ok(StorageStatus {
-                        interval_count: row.get(0)?,
-                        last_event_at: row.get(1)?,
-                        focused_active: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                        open_active: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                        idle_active: 0,
-                        locked_active: 0,
-                        sleep_active: 0,
-                        daemon_active: 0,
-                        last_heartbeat_at: None,
-                    })
-                },
-            )
-            .context("failed to read storage status")?;
-
-        self.conn
-            .query_row(
-                "
-                SELECT
-                    SUM(CASE WHEN ended_at IS NULL AND kind = 'idle' THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN ended_at IS NULL AND kind = 'locked' THEN 1 ELSE 0 END)
-                FROM session_intervals
-                ",
-                [],
-                |row| {
-                    status.idle_active = row.get::<_, Option<i64>>(0)?.unwrap_or(0);
-                    status.locked_active = row.get::<_, Option<i64>>(1)?.unwrap_or(0);
-                    Ok(())
-                },
-            )
-            .context("failed to read session storage status")?;
-
-        let session_last_event_at = self
-            .conn
-            .query_row(
-                "SELECT MAX(COALESCE(ended_at, started_at)) FROM session_intervals",
-                [],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .context("failed to read session event status")?;
-        status.last_event_at = latest_timestamp(status.last_event_at, session_last_event_at);
-
-        self.conn
-            .query_row(
-                "
-                SELECT
-                    SUM(CASE WHEN ended_at IS NULL AND kind = 'sleep' THEN 1 ELSE 0 END),
-                    MAX(COALESCE(ended_at, started_at))
-                FROM unobserved_intervals
-                ",
-                [],
-                |row| {
-                    status.sleep_active = row.get::<_, Option<i64>>(0)?.unwrap_or(0);
-                    let last_system_event_at = row.get::<_, Option<i64>>(1)?;
-                    status.last_event_at =
-                        latest_timestamp(status.last_event_at, last_system_event_at);
-                    Ok(())
-                },
-            )
-            .context("failed to read system interval status")?;
-
-        let daemon_last_event_at = self
-            .conn
-            .query_row("SELECT MAX(occurred_at) FROM daemon_events", [], |row| {
-                row.get::<_, Option<i64>>(0)
-            })
-            .context("failed to read daemon event status")?;
-        status.last_event_at = latest_timestamp(status.last_event_at, daemon_last_event_at);
-
-        self.conn
-            .query_row(
-                "
-                SELECT COUNT(*), MAX(last_heartbeat_at)
-                FROM daemon_runs
-                WHERE stopped_at IS NULL
-                ",
-                [],
-                |row| {
-                    status.daemon_active = row.get(0)?;
-                    status.last_heartbeat_at = row.get(1)?;
-                    Ok(())
-                },
-            )
-            .context("failed to read daemon storage status")?;
-
-        Ok(status)
-    }
-
-    pub fn total_duration(&self) -> Result<i64> {
-        let now = clock::local_now().timestamp();
-        let start: i64 = self
-            .conn
-            .query_row("SELECT MIN(started_at) FROM intervals", [], |row| {
-                row.get(0)
-            })
-            .optional()?
-            .flatten()
-            .unwrap_or(now);
-        Ok(now.saturating_sub(start))
     }
 
     pub fn totals_for_date_range(&self, from: &str, to: &str) -> Result<Vec<AppTotals>> {
@@ -1538,48 +1452,6 @@ impl Storage {
             .timestamp();
 
         self.totals_between(start, end)
-    }
-
-    pub fn focused_title_totals_between(
-        &self,
-        start: i64,
-        end: i64,
-        limit: usize,
-    ) -> Result<Vec<TitleTotals>> {
-        let mut stmt = self.conn.prepare(
-            "
-            SELECT
-                app_class,
-                title,
-                SUM(overlap_seconds) AS focused_seconds
-            FROM (
-                SELECT
-                    app_class,
-                    title,
-                    MAX(0, MIN(COALESCE(ended_at, ?2), ?2) - MAX(started_at, ?1)) AS overlap_seconds
-                FROM report_intervals
-                WHERE kind = 'focused'
-                  AND title IS NOT NULL
-                  AND trim(title) <> ''
-                  AND started_at < ?2
-                  AND COALESCE(ended_at, ?2) > ?1
-            )
-            WHERE overlap_seconds > 0
-            GROUP BY app_class, title
-            ORDER BY focused_seconds DESC, app_class ASC, title ASC
-            LIMIT ?3
-            ",
-        )?;
-        let rows = stmt
-            .query_map(params![start, end, limit.max(1) as i64], |row| {
-                Ok(TitleTotals {
-                    app_class: row.get(0)?,
-                    title: row.get(1)?,
-                    focused_seconds: row.get(2)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
     }
 
     pub fn focused_title_totals_by_app_between(
@@ -1694,6 +1566,18 @@ impl Storage {
         end: i64,
         focus: &[FocusedIntervalMetadata],
     ) -> Result<Vec<(String, TimelineInterval)>> {
+        self.browser_slices(start, end, focus, Some)
+    }
+
+    /// Map attribution sources to the same browser keys used in `focus`
+    /// before resolving competing confirmations.
+    pub(crate) fn browser_slices(
+        &self,
+        start: i64,
+        end: i64,
+        focus: &[FocusedIntervalMetadata],
+        browser_key: impl Fn(String) -> Option<String>,
+    ) -> Result<Vec<(String, TimelineInterval)>> {
         // Read each attribution once; an SQL overlap join repeatedly scans history
         // for every focused interval, even when only a few pairs overlap.
         let mut stmt = self.conn.prepare(
@@ -1720,8 +1604,10 @@ impl Storage {
         // Exits sort before entries at equal timestamps for half-open intervals.
         let mut events = BTreeMap::<String, Vec<(i64, bool, Option<usize>)>>::new();
         for (i, (_, app, _, a, b, _)) in rows.iter().enumerate() {
-            if b > a {
-                let e = events.entry(app.clone()).or_default();
+            if b > a
+                && let Some(key) = browser_key(app.clone())
+            {
+                let e = events.entry(key).or_default();
                 e.push((*a, true, Some(i)));
                 e.push((*b, false, Some(i)));
             }
@@ -1859,55 +1745,6 @@ impl Storage {
             }
         }
         Ok(output)
-    }
-
-    pub fn focused_app_daily_totals_between(
-        &self,
-        start: i64,
-        end: i64,
-    ) -> Result<Vec<AppDayTotals>> {
-        if end <= start {
-            return Ok(Vec::new());
-        }
-
-        let (range_start_date, days) = local_day_range(start, end)?;
-        let boundaries = local_midnight_boundaries(range_start_date, days)?;
-        let labels = (0..days)
-            .map(|offset| {
-                let day = range_start_date + chrono::Duration::days(offset as i64);
-                (
-                    day.format("%Y-%m-%d").to_string(),
-                    day.format("%b %-d").to_string(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut totals = BTreeMap::<(usize, String), i64>::new();
-
-        for (app_class, started_at, ended_at) in self.focused_intervals_between(start, end)? {
-            for (index, window) in boundaries.windows(2).enumerate() {
-                let overlap = ended_at.min(window[1]).min(end) - started_at.max(window[0]);
-                if overlap > 0 {
-                    *totals.entry((index, app_class.clone())).or_default() += overlap;
-                }
-            }
-        }
-
-        let mut rows = totals
-            .into_iter()
-            .map(|((index, app_class), focused_seconds)| AppDayTotals {
-                date: labels[index].0.clone(),
-                label: labels[index].1.clone(),
-                app_class,
-                focused_seconds,
-            })
-            .collect::<Vec<_>>();
-        rows.sort_by(|left, right| {
-            left.date
-                .cmp(&right.date)
-                .then_with(|| right.focused_seconds.cmp(&left.focused_seconds))
-                .then_with(|| left.app_class.cmp(&right.app_class))
-        });
-        Ok(rows)
     }
 
     pub fn focused_timeline_between(&self, start: i64, end: i64) -> Result<Vec<TimelineInterval>> {
@@ -2090,39 +1927,6 @@ impl Storage {
             workspaces,
             app_workspaces,
         })
-    }
-
-    pub fn focus_heatmap_between(&self, start: i64, end: i64) -> Result<Vec<FocusHeatCell>> {
-        let mut totals = BTreeMap::<(u32, u32), i64>::new();
-        for weekday in 0..7 {
-            for hour in 0..24 {
-                totals.insert((weekday, hour), 0);
-            }
-        }
-
-        if end <= start {
-            return Ok(totals
-                .into_iter()
-                .map(|((weekday, hour), focused_seconds)| FocusHeatCell {
-                    weekday,
-                    hour,
-                    focused_seconds,
-                })
-                .collect());
-        }
-
-        for (_, cursor, interval_end) in self.focused_intervals_between(start, end)? {
-            add_hourly_focus_rollup(&mut totals, cursor, interval_end);
-        }
-
-        Ok(totals
-            .into_iter()
-            .map(|((weekday, hour), focused_seconds)| FocusHeatCell {
-                weekday,
-                hour,
-                focused_seconds,
-            })
-            .collect())
     }
 
     pub fn focused_workspace_totals_between(
@@ -2462,7 +2266,11 @@ impl Storage {
             )
         })?;
         self.validate_known_migrations(&applied)?;
-        if let Some(migration) = missing_migration(&applied) {
+        // Only the additive policy metadata migration is optional for reads.
+        if let Some(migration) = MIGRATIONS
+            .iter()
+            .find(|m| m.version != 13 && !applied.contains(&m.version))
+        {
             anyhow::bail!(
                 "database {} is not initialized or needs migration (missing migration {}: {}); start nagorid once with write access before running read-only reports",
                 self.path.display(),
@@ -2683,6 +2491,14 @@ fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
 }
 
 fn validate_required_schema(conn: &Connection) -> rusqlite::Result<()> {
+    let has_policy: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=13)",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_policy {
+        conn.prepare("SELECT focus_policy_version FROM intervals LIMIT 0")?;
+    }
     for statement in [
         "SELECT id, kind, app_class, window_address, title, workspace, monitor, started_at, ended_at FROM intervals LIMIT 0",
         "SELECT id, kind, source, started_at, ended_at FROM session_intervals LIMIT 0",
@@ -2980,6 +2796,19 @@ fn migrate_0008_add_active_interval_invariants(tx: &Transaction<'_>) -> rusqlite
 fn migrate_0010_browser_confirmation(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch("ALTER TABLE browser_domain_intervals ADD COLUMN last_confirmed_at INTEGER;
         CREATE TABLE browser_activity_state (app_class TEXT PRIMARY KEY, updated_at INTEGER NOT NULL);")
+}
+
+fn migrate_0012_browser_watermarks(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "INSERT INTO browser_activity_state(app_class, updated_at)
+         SELECT app_class, MAX(COALESCE(last_confirmed_at, started_at))
+         FROM browser_domain_intervals GROUP BY app_class
+         ON CONFLICT(app_class) DO UPDATE
+         SET updated_at = MAX(browser_activity_state.updated_at, excluded.updated_at);
+         CREATE INDEX idx_browser_domain_active
+         ON browser_domain_intervals(app_class, source, id DESC)
+         WHERE ended_at IS NULL;",
+    )
 }
 
 pub(crate) fn merge_windows(mut spans: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
@@ -3780,14 +3609,6 @@ fn copy_legacy_db_if_needed(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn latest_timestamp(left: Option<i64>, right: Option<i64>) -> Option<i64> {
-    match (left, right) {
-        (Some(left), Some(right)) => Some(left.max(right)),
-        (Some(value), None) | (None, Some(value)) => Some(value),
-        (None, None) => None,
-    }
-}
-
 fn ensure_row_was_closeable(conn: &Connection, table: &str, id: i64, updated: usize) -> Result<()> {
     if updated > 0 {
         return Ok(());
@@ -3870,8 +3691,11 @@ fn add_daily_app_rollup(
     start: i64,
     end: i64,
 ) {
-    for (index, window) in boundaries.windows(2).enumerate() {
-        let overlap = ended_at.min(window[1]).min(end) - started_at.max(window[0]).max(start);
+    let started_at = started_at.max(start);
+    let ended_at = ended_at.min(end);
+    for index in overlapping_days(boundaries, started_at, ended_at) {
+        let window = &boundaries[index..=index + 1];
+        let overlap = ended_at.min(window[1]) - started_at.max(window[0]);
         if overlap > 0 {
             *totals.entry((index, app_class.to_string())).or_default() += overlap;
         }
@@ -4198,7 +4022,7 @@ mod tests {
 
         assert_eq!(
             migration_versions(&storage.conn),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         let interval_columns = table_columns(&storage.conn, "intervals");
         assert!(interval_columns.iter().any(|column| column == "workspace"));
@@ -4479,7 +4303,7 @@ mod tests {
 
         assert_eq!(
             migration_versions(&storage.conn),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         let interval_columns = table_columns(&storage.conn, "intervals");
         assert!(interval_columns.iter().any(|column| column == "workspace"));
@@ -4510,7 +4334,7 @@ mod tests {
 
         assert_eq!(
             migration_versions(&storage.conn),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
     }
 
@@ -4564,7 +4388,7 @@ mod tests {
 
         assert_eq!(
             migration_versions(&storage.conn),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         let sleep = storage
             .start_system_interval(SystemIntervalKind::Sleep, Some("test"), 200)
@@ -4795,6 +4619,183 @@ mod tests {
         assert_eq!(rows[2].workspace, "code");
         assert_eq!(rows[2].app_class, "firefox");
         assert_eq!(rows[2].focused_seconds, 30);
+    }
+
+    #[test]
+    fn report_snapshot_survives_concurrent_writes_and_releases_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("snapshot.db");
+        let config = Config::default();
+        let writer = Storage::open(Some(&db), &config).unwrap();
+        let now = crate::clock::unix_now();
+        let id = writer
+            .start_interval(IntervalKind::Focused, "editor", None, None, now - 60)
+            .unwrap();
+        let reader = Storage::open_read_only(Some(&db), &config).unwrap();
+        reader
+            .read_snapshot(|| {
+                let before = reader.totals_between(now - 60, now)?;
+                writer.close_interval(id, now - 30)?;
+                writer.start_interval(IntervalKind::Focused, "firefox", None, None, now - 30)?;
+                let after = reader.read_snapshot(|| reader.totals_between(now - 60, now))?;
+                assert_eq!(before.len(), after.len());
+                assert_eq!(after[0].focused_seconds, 60);
+                assert_eq!(after[0].app_class, "editor");
+                let pinned = crate::clock::utc_now();
+                let summary = crate::report::widget_summary_for_period(
+                    &reader,
+                    &mut SteamResolver::default(),
+                    &config,
+                    crate::report::Lens::Day,
+                    0,
+                )?;
+                assert_eq!(summary.top_app.unwrap().app_class, "editor");
+                let detail = crate::report::activity_detail(
+                    &reader,
+                    &mut SteamResolver::default(),
+                    &config,
+                    crate::report::Lens::Day,
+                    0,
+                    "app",
+                    "editor",
+                )?;
+                assert!(detail.activities.iter().all(|a| a.key == "editor"));
+                // Export nests a full report and then raw reads in the same snapshot.
+                let export = crate::export::build_data_export(
+                    &reader,
+                    &mut SteamResolver::default(),
+                    &config,
+                    crate::export::DataExportOptions {
+                        lens: crate::report::Lens::Day,
+                        offset: 0,
+                        scope: crate::export::DataExportScope::All,
+                    },
+                )?;
+                assert!(
+                    export
+                        .aggregate
+                        .unwrap()
+                        .app_totals
+                        .iter()
+                        .all(|r| r.app_class == "editor")
+                );
+                assert_eq!(crate::clock::utc_now(), pinned);
+                let sql_now: i64 = reader
+                    .conn
+                    .query_row("SELECT nagori_now()", [], |r| r.get(0))?;
+                assert_eq!(sql_now, pinned.timestamp());
+                assert!(
+                    export
+                        .raw
+                        .unwrap()
+                        .intervals
+                        .iter()
+                        .all(|r| r.app_class == "editor")
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(reader.totals_between(now - 60, now).unwrap().len(), 2);
+        let failed: anyhow::Result<()> =
+            reader.read_snapshot(|| anyhow::bail!("deliberate failure"));
+        assert!(failed.is_err());
+        assert!(reader.conn.is_autocommit());
+    }
+
+    #[test]
+    fn watermark_migration_preserves_historical_and_newer_clear_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("watermarks.db");
+        let config = Config::default();
+        let mut storage = Storage::open(Some(&db), &config).unwrap();
+        storage
+            .record_browser_domain("zen", "zen", "example.com", 200)
+            .unwrap();
+        storage
+            .record_browser_state("firefox", "firefox", None, 400)
+            .unwrap();
+        storage
+            .conn
+            .execute(
+                "DELETE FROM browser_activity_state WHERE app_class='zen'",
+                [],
+            )
+            .unwrap();
+        storage.conn.execute("INSERT INTO browser_domain_intervals(source,app_class,domain,started_at,last_confirmed_at,ended_at) VALUES ('firefox','firefox','example.org',100,300,300)", []).unwrap();
+        storage
+            .conn
+            .execute("DELETE FROM schema_migrations WHERE version=12", [])
+            .unwrap();
+        storage
+            .conn
+            .execute("DROP INDEX idx_browser_domain_active", [])
+            .unwrap();
+        drop(storage);
+        let mut storage = Storage::open(Some(&db), &config).unwrap();
+        storage
+            .record_browser_state("zen", "zen", None, 199)
+            .unwrap();
+        let zen: i64 = storage
+            .conn
+            .query_row(
+                "SELECT updated_at FROM browser_activity_state WHERE app_class='zen'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let firefox: i64 = storage
+            .conn
+            .query_row(
+                "SELECT updated_at FROM browser_activity_state WHERE app_class='firefox'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((zen, firefox), (200, 400));
+        let plan = explain_plan(
+            &storage.conn,
+            "EXPLAIN QUERY PLAN SELECT updated_at FROM browser_activity_state WHERE app_class='zen'",
+        );
+        assert!(
+            plan.iter()
+                .any(|p| p.contains("SEARCH") && p.contains("INDEX")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn daily_app_rollup_matches_full_scan_across_bounds_and_dst_lengths() {
+        // Include 23- and 25-hour days; timestamp boundaries need not be uniform.
+        let boundaries = [0, 86_400, 169_200, 259_200, 345_600];
+        let points = [
+            -10, 0, 1, 86_399, 86_400, 169_200, 259_200, 345_600, 345_610,
+        ];
+        for start in [0, 100, 86_400] {
+            for end in [169_200, 345_600] {
+                for a in points {
+                    for b in points {
+                        let mut expected = std::collections::BTreeMap::new();
+                        for (index, window) in boundaries.windows(2).enumerate() {
+                            let overlap = b.min(window[1]).min(end) - a.max(window[0]).max(start);
+                            if overlap > 0 {
+                                expected.insert((index, "editor".to_string()), overlap);
+                            }
+                        }
+                        let mut actual = std::collections::BTreeMap::new();
+                        super::add_daily_app_rollup(
+                            &mut actual,
+                            &boundaries,
+                            "editor",
+                            a,
+                            b,
+                            start,
+                            end,
+                        );
+                        assert_eq!(actual, expected, "interval {a}..{b}, range {start}..{end}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -5084,7 +5085,7 @@ mod tests {
         assert_eq!(
             diagnostic.schema_status,
             StorageSchemaStatus::Current {
-                applied_migrations: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+                applied_migrations: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
             }
         );
     }

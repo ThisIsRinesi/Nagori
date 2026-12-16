@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+if [ -f "$root/Cargo.toml" ]; then
+    (cd "$root" && cargo build --locked --quiet --bins)
+    target=${CARGO_TARGET_DIR:-target}
+    case "$target" in
+        /*) ;;
+        *) target="$root/$target" ;;
+    esac
+    backend="$target/debug/nagori"
+else
+    backend="$root/bin/nagori"
+fi
+if [ "$#" -eq 1 ] && [ "$1" = --version ]; then
+    exec "$backend" --version
+fi
+exec "${NAGORI_PYTHON:-/usr/bin/python3}" -B "$root/desktop/main.py" --backend "$backend" "$@"

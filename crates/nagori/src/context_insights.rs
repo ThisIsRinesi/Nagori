@@ -15,11 +15,11 @@ use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
-struct Block {
-    app: String,
-    start: i64,
-    end: i64,
-    date: NaiveDate,
+pub(crate) struct Block {
+    pub(crate) app: String,
+    pub(crate) start: i64,
+    pub(crate) end: i64,
+    pub(crate) date: NaiveDate,
 }
 
 fn median(mut values: Vec<i64>) -> i64 {
@@ -29,7 +29,7 @@ fn median(mut values: Vec<i64>) -> i64 {
 
 // Intersect with observation and subtract pauses before constructing stretches.
 // Audio changes and window-title changes never create artificial app switches.
-fn blocks(context: &AnalysisContext, from: i64, to: i64) -> Result<Vec<Block>> {
+pub(crate) fn blocks(context: &AnalysisContext, from: i64, to: i64) -> Result<Vec<Block>> {
     let mut out: Vec<Block> = Vec::new();
     for interval in &context.focus {
         let a = interval.started_at.max(from);
@@ -102,6 +102,10 @@ pub(crate) fn history(
     }
     if let Some(handoff) = handoff(config, &blocks, cutoff, selector) {
         out.push(handoff);
+    }
+    out.extend(change_patterns(context, config, &blocks, cutoff, selector)?);
+    if let Some(item) = return_loops(config, &blocks, selector) {
+        out.push(item);
     }
     Ok(out)
 }
@@ -208,6 +212,8 @@ fn handoff(
             || a.date != b.date
             || a.end != b.start
             || a.app == b.app
+            || crate::browser::is_browser_class(&a.app)
+            || crate::browser::is_browser_class(&b.app)
             || a.end - a.start < 30
             || b.end - b.start < 30
             || selector.is_some_and(|(_, key)| key != a.app && key != b.app)
@@ -259,6 +265,9 @@ pub(crate) fn audio(
         return None;
     }
     let domain = source.attribution == "domain";
+    if !domain && crate::browser::is_browser_class(&source.app_class) {
+        return None;
+    }
     let label = if domain {
         source.label.clone()
     } else {
@@ -282,14 +291,507 @@ pub(crate) fn audio(
     })
 }
 
+// Compare complete, observable pairs exactly one week apart. All components
+// use the same cohort, so their signed deltas reconcile with the total.
+/// Replace browser containers with their recorded foreground domains, once.
+/// Unknown browser time remains a neutral residual so components still reconcile.
+fn contribution_sums(
+    context: &AnalysisContext,
+    blocks: &[Block],
+    pairs: &[(NaiveDate, NaiveDate)],
+) -> Option<BTreeMap<String, [i64; 2]>> {
+    let mut domains = BTreeMap::<String, Vec<(i64, i64, String)>>::new();
+    for (browser, interval) in &context.domains {
+        if interval.app_class.trim().is_empty() {
+            continue;
+        }
+        domains
+            .entry(identity::canonical_app_class(browser))
+            .or_default()
+            .push((
+                interval.started_at,
+                interval.ended_at,
+                interval.app_class.clone(),
+            ));
+    }
+    for intervals in domains.values_mut() {
+        intervals.sort_by_key(|i| i.0);
+        let mut cursor = i64::MIN;
+        intervals.retain_mut(|i| {
+            i.0 = i.0.max(cursor);
+            if i.1 <= i.0 {
+                return false;
+            }
+            cursor = i.1;
+            true
+        });
+    }
+    let mut sums = BTreeMap::<String, [i64; 2]>::new();
+    let mut coverage = BTreeMap::<NaiveDate, [i64; 2]>::new();
+    for block in blocks {
+        for side in 0..2 {
+            if !pairs
+                .iter()
+                .any(|p| block.date == if side == 0 { p.0 } else { p.1 })
+            {
+                continue;
+            }
+            if !crate::browser::is_browser_class(&block.app) {
+                sums.entry(block.app.clone()).or_default()[side] += block.end - block.start;
+                continue;
+            }
+            // Foreground is exclusive. Clip overlapping/malformed domain rows
+            // to a monotonic cursor rather than double-counting browser time.
+            let mut cursor = block.start;
+            let mut captured = 0;
+            if let Some(intervals) = domains.get(&block.app) {
+                let first = intervals.partition_point(|i| i.1 <= block.start);
+                for (start, end, domain) in &intervals[first..] {
+                    if *start >= block.end {
+                        break;
+                    }
+                    let a = (*start).max(cursor);
+                    let b = (*end).min(block.end);
+                    if b <= a {
+                        continue;
+                    }
+                    sums.entry("unattributed-browsing".into()).or_default()[side] += a - cursor;
+                    sums.entry(format!("domain:{domain}")).or_default()[side] += b - a;
+                    captured += b - a;
+                    cursor = b;
+                }
+            }
+            sums.entry("unattributed-browsing".into()).or_default()[side] += block.end - cursor;
+            let day = coverage.entry(block.date).or_default();
+            day[0] += captured;
+            day[1] += block.end - block.start;
+        }
+    }
+    sums.retain(|_, seconds| seconds[0] > 0 || seconds[1] > 0);
+    // Each compared day needs attributable browsing; missing capture is not
+    // evidence that a website went unused.
+    coverage
+        .values()
+        .all(|c| c[0] * 100 >= c[1] * 90)
+        .then_some(sums)
+}
+
+fn change_patterns(
+    context: &AnalysisContext,
+    config: &Config,
+    blocks: &[Block],
+    cutoff: NaiveDate,
+    selector: Option<(&str, &str)>,
+) -> Result<Vec<Insight>> {
+    let mut pairs = Vec::new();
+    for n in 1..=7 {
+        let recent = cutoff - Duration::days(n);
+        let previous = recent - Duration::days(7);
+        if [recent, previous].iter().all(|d| {
+            let a = midnight(*d).unwrap();
+            let b = midnight(*d + Duration::days(1)).unwrap();
+            context.observation.eligible(a, b)
+        }) {
+            pairs.push((recent, previous));
+        }
+    }
+    if pairs.len() < 4 {
+        return Ok(vec![]);
+    }
+    let clock_shift = schedule_shift(blocks, &pairs, config, selector);
+    let mut sums = BTreeMap::<String, [i64; 2]>::new();
+    let mut counts = BTreeMap::<String, [usize; 2]>::new();
+    for block in blocks {
+        if selector.is_some_and(|(_, key)| key != block.app) {
+            continue;
+        }
+        for side in 0..2 {
+            if pairs
+                .iter()
+                .any(|p| block.date == if side == 0 { p.0 } else { p.1 })
+            {
+                sums.entry(block.app.clone()).or_default()[side] += block.end - block.start;
+                // Completed uninterrupted stays only, no fragments clipped by
+                // midnight, a pause, report cutoff, or observation loss.
+                if block.start > midnight(block.date)?
+                    && block.end < midnight(block.date + Duration::days(1))?
+                    && context.observation.covered(block.start - 1, block.end + 1)
+                        == block.end - block.start + 2
+                    && context.pauses.covered(block.start - 1, block.end + 1) == 0
+                {
+                    counts.entry(block.app.clone()).or_default()[side] += 1;
+                }
+            }
+        }
+    }
+    let current_dates: Vec<_> = pairs.iter().rev().map(|p| p.0.to_string()).collect();
+    let baseline_dates: Vec<_> = pairs.iter().rev().map(|p| p.1.to_string()).collect();
+    let current: i64 = sums.values().map(|v| v[0]).sum();
+    let baseline: i64 = sums.values().map(|v| v[1]).sum();
+    let comparison = TrendComparison {
+        current_seconds: current,
+        baseline_seconds: baseline,
+        current_dates: current_dates.clone(),
+        baseline_dates: baseline_dates.clone(),
+    };
+    let support = InsightSupport {
+        comparison: Some(comparison), period_start_date: current_dates.first().cloned(), period_end_date: current_dates.last().cloned(),
+        method: Some("Sums over at least four pairs of completed local days, exactly seven days apart. Both days require at least 90% observation; each compared day also needs at least 90% website attribution of any browser time. Contributions use the same dates and reconcile to the total. Recorded websites replace their browser time; unknown browser time is an unattributed residual. Website time and background audio are never added on top of app time. This describes a change, not its cause.".into()),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    out.extend(clock_shift);
+    let delta = current - baseline;
+    if selector.is_none()
+        && delta.abs() >= 1800
+        && delta.abs() * 100 >= baseline.max(1) * 15
+        && let Some(driver_sums) = contribution_sums(context, blocks, &pairs)
+    {
+        let mut contributions: Vec<_> = driver_sums
+            .iter()
+            .map(|(app, seconds)| crate::insights::ChangeContribution {
+                app_class: app.clone(),
+                label: if let Some(domain) = app.strip_prefix("domain:") {
+                    domain.into()
+                } else if app == "unattributed-browsing" {
+                    "Unattributed browsing".into()
+                } else {
+                    config.app_label(app, || identity::display_name(app))
+                },
+                current_seconds: seconds[0],
+                baseline_seconds: seconds[1],
+                delta_seconds: seconds[0] - seconds[1],
+            })
+            .collect();
+        contributions.sort_by_key(|c| {
+            (
+                std::cmp::Reverse(c.delta_seconds.abs()),
+                c.app_class.clone(),
+            )
+        });
+        let lead = &contributions[0];
+        out.push(Insight {
+            kind: InsightKind::ChangeDrivers, category: InsightCategory::Patterns, tone: InsightTone::Info,
+            title: "What's behind the change".into(), value: format!("{} {}", analytics::format_duration(delta.abs()), if delta > 0 { "more" } else { "less" }),
+            explanation: format!("Across {} comparable days, {} changed by {} {}. Open the breakdown to see each app or website contribution.", pairs.len(), lead.label, analytics::format_duration(lead.delta_seconds.abs()), if lead.delta_seconds > 0 { "more" } else { "less" }),
+            confidence: InsightConfidence::Medium, evidence: evidence(pairs.len() * 2, 8, current),
+            supporting: InsightSupport { contributions, delta_seconds: Some(delta), ..support.clone() },
+        });
+    }
+    for (app, count) in counts {
+        if crate::browser::is_browser_class(&app) {
+            continue;
+        }
+        if count[0] < 8 || count[1] < 8 {
+            continue;
+        }
+        let difference = count[0] as i64 - count[1] as i64;
+        if difference.abs() < 5 || difference.abs() * 100 < count[1] as i64 * 30 {
+            continue;
+        }
+        let label = config.app_label(&app, || identity::display_name(&app));
+        let seconds = sums[&app];
+        out.push(Insight {
+            kind: InsightKind::VisitFrequency, category: InsightCategory::Apps, tone: InsightTone::Info,
+            title: format!("More or fewer stops in {label}"), value: format!("{} → {} stays", count[1], count[0]),
+            explanation: format!("Across {} matched days, completed uninterrupted stays changed from {} to {}. Recorded time changed from {} to {}. A stay is not necessarily a separate task.", pairs.len(), count[1], count[0], analytics::format_duration(seconds[1]), analytics::format_duration(seconds[0])),
+            confidence: InsightConfidence::Medium, evidence: evidence(pairs.len() * 2, 8, seconds[0]),
+            supporting: InsightSupport { activity_kind: Some("app".into()), activity_key: Some(app.clone()), app_class: Some(app), app_label: Some(label), occurrence_count: Some(count[0]), eligible_count: Some(pairs.len()), comparison: Some(TrendComparison { current_seconds: seconds[0], baseline_seconds: seconds[1], current_dates: current_dates.clone(), baseline_dates: baseline_dates.clone() }),
+                method: Some("Matched completed days with at least 90% observation. Counts exclude stays touching midnight, observation boundaries, or pauses. Time includes all recorded app stretches on those dates. A 30% and five-stay change is required; this is descriptive, not a sustained-trend test.".into()), ..support.clone() },
+        });
+    }
+    Ok(out)
+}
+
+fn return_loops(
+    config: &Config,
+    blocks: &[Block],
+    selector: Option<(&str, &str)>,
+) -> Option<Insight> {
+    let mut loops = BTreeMap::<(String, String), Vec<&Block>>::new();
+    for triple in blocks.windows(3) {
+        let (a, b, c) = (&triple[0], &triple[1], &triple[2]);
+        if a.app == c.app
+            && a.app != b.app
+            && !crate::browser::is_browser_class(&a.app)
+            && !crate::browser::is_browser_class(&b.app)
+            && a.end == b.start
+            && b.end == c.start
+            && a.date == c.date
+            && a.end - a.start >= 60
+            && c.end - c.start >= 60
+            && (30..=300).contains(&(b.end - b.start))
+            && selector.is_none_or(|(_, key)| key == a.app || key == b.app)
+        {
+            loops
+                .entry((a.app.clone(), b.app.clone()))
+                .or_default()
+                .push(b);
+        }
+    }
+    let ((a, b), visits) = loops
+        .into_iter()
+        .filter(|(_, v)| {
+            v.len() >= 6 && v.iter().map(|b| b.date).collect::<BTreeSet<_>>().len() >= 3
+        })
+        .max_by_key(|(_, v)| v.len())?;
+    let dates: Vec<_> = visits
+        .iter()
+        .map(|b| b.date.to_string())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Some(Insight {
+        kind: InsightKind::ReturnLoop, category: InsightCategory::Patterns, tone: InsightTone::Info,
+        title: "A familiar round trip".into(), value: format!("{} → {} → {}", config.app_label(&a, || identity::display_name(&a)), config.app_label(&b, || identity::display_name(&b)), config.app_label(&a, || identity::display_name(&a))),
+        explanation: format!("This sequence appeared {} times across {} days: at least a minute in the first app, 30 seconds to five minutes in the second, then at least a minute back. These may be useful parts of the same activity.", visits.len(), dates.len()),
+        confidence: InsightConfidence::Medium, evidence: evidence(dates.len(), 3, visits.iter().map(|b| b.end-b.start).sum()),
+        supporting: InsightSupport { activity_kind: Some("app".into()), activity_key: Some(a.clone()), app_class: Some(a.clone()), app_label: Some(config.app_label(&a, || identity::display_name(&a))), occurrence_count: Some(visits.len()), period_start_date: dates.first().cloned(), period_end_date: dates.last().cloned(), matching_dates: Some(dates), method: Some("Repeated directly adjacent A–B–A sequences over the last 35 completed days. Pauses, midnight and missing observation break the sequence. Counts describe repetition, not distraction or statistical surprise.".into()), ..Default::default() },
+    })
+}
+
+fn schedule_shift(
+    blocks: &[Block],
+    pairs: &[(NaiveDate, NaiveDate)],
+    config: &Config,
+    selector: Option<(&str, &str)>,
+) -> Option<Insight> {
+    use chrono::Timelike;
+    // Weighted circular center respects activity around midnight. A diffuse or
+    // bimodal day has no meaningful single center and is excluded.
+    let center = |date: NaiveDate| -> Option<i64> {
+        let (mut x, mut y, mut seconds) = (0.0, 0.0, 0i64);
+        for b in blocks
+            .iter()
+            .filter(|b| b.date == date && selector.is_none_or(|(_, key)| key == b.app))
+        {
+            let mut at = b.start;
+            while at < b.end {
+                let stop = (at + 300).min(b.end);
+                let t = Local.timestamp_opt(at + (stop - at) / 2, 0).single()?;
+                let angle =
+                    f64::from(t.num_seconds_from_midnight()) / 86400.0 * std::f64::consts::TAU;
+                x += angle.cos() * (stop - at) as f64;
+                y += angle.sin() * (stop - at) as f64;
+                seconds += stop - at;
+                at = stop;
+            }
+        }
+        if seconds < 1800 || x.hypot(y) / (seconds as f64) < 0.5 {
+            return None;
+        }
+        Some(
+            (y.atan2(x).rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU * 86400.0).round()
+                as i64,
+        )
+    };
+    let comparisons: Vec<_> = pairs
+        .iter()
+        .filter_map(|&(a, b)| {
+            Some((
+                a,
+                b,
+                (center(a)? - center(b)? + 43200).rem_euclid(86400) - 43200,
+            ))
+        })
+        .collect();
+    if comparisons.len() < 4 {
+        return None;
+    }
+    let delta = median(comparisons.iter().map(|p| p.2).collect());
+    let noise = median(comparisons.iter().map(|p| (p.2 - delta).abs()).collect());
+    let agreeing = comparisons
+        .iter()
+        .filter(|p| p.2.signum() == delta.signum())
+        .count();
+    if delta.abs() < 1800.max(noise * 2) || agreeing * 4 < comparisons.len() * 3 {
+        return None;
+    }
+    let label = selector.map(|(_, key)| config.app_label(key, || identity::display_name(key)));
+    Some(Insight {
+        kind: InsightKind::ScheduleShift, category: InsightCategory::Patterns, tone: InsightTone::Info,
+        title: label.as_ref().map_or("Your activity shifted on the clock".into(), |label| format!("{label} shifted on the clock")),
+        value: format!("{} {}", analytics::format_duration(delta.abs()), if delta > 0 { "later" } else { "earlier" }),
+        explanation: format!("The center of recorded activity moved {} on {} comparable weekdays. This describes when computer activity happened, not sleep or attention.", if delta > 0 { "later" } else { "earlier" }, comparisons.len()),
+        confidence: InsightConfidence::Medium, evidence: evidence(comparisons.len() * 2, 8, 0),
+        supporting: InsightSupport { activity_kind: selector.map(|_| "app".into()), activity_key: selector.map(|(_, key)| key.into()), app_label: label,
+            matching_dates: Some(comparisons.iter().map(|p| p.0.to_string()).collect()),
+            period_start_date: pairs.iter().map(|p| p.0).min().map(|d| d.to_string()), period_end_date: pairs.iter().map(|p| p.0).max().map(|d| d.to_string()),
+            delta_seconds: Some(delta), method: Some("Circular time-of-day centers weighted by foreground duration, on completed days with 90% observation, paired seven days apart. Each day needs 30 minutes of use and circular concentration of at least 0.5. Four pairs, 75% directional agreement, a 30-minute change and twice the median absolute deviation are required. Circular differences take the shorter direction across midnight. These heuristic thresholds are not a significance test.".into()), ..Default::default() },
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn website_contributions_replace_browser_time_and_reconcile_unknown_and_overlap() {
+        let (mut context, cutoff) = fixture(1200);
+        for interval in &mut context.focus {
+            if interval.app_class == "browser" {
+                interval.app_class = "zen".into();
+                // Two overlapping sources, plus missing capture at the end.
+                for (offset, duration, domain) in [
+                    (0, 300, "docs.example"),
+                    (
+                        200,
+                        interval.ended_at - interval.started_at - 210,
+                        "chat.example",
+                    ),
+                ] {
+                    context.domains.push((
+                        "zen-bin".into(),
+                        TimelineInterval {
+                            kind: IntervalKind::Focused,
+                            app_class: domain.into(),
+                            started_at: interval.started_at + offset,
+                            ended_at: interval.started_at + offset + duration,
+                        },
+                    ));
+                }
+            }
+        }
+        let recorded = blocks(&context, context.scan_start, midnight(cutoff).unwrap()).unwrap();
+        let findings =
+            change_patterns(&context, &Config::default(), &recorded, cutoff, None).unwrap();
+        let change = findings
+            .iter()
+            .find(|i| i.kind == InsightKind::ChangeDrivers)
+            .unwrap();
+        let contributions = &change.supporting.contributions;
+        assert!(
+            contributions
+                .iter()
+                .any(|c| c.app_class == "domain:docs.example")
+        );
+        assert!(
+            contributions
+                .iter()
+                .any(|c| c.app_class == "unattributed-browsing")
+        );
+        assert!(
+            !contributions
+                .iter()
+                .any(|c| crate::browser::is_browser_class(&c.app_class))
+        );
+        let comparison = change.supporting.comparison.as_ref().unwrap();
+        assert_eq!(
+            contributions.iter().map(|c| c.current_seconds).sum::<i64>(),
+            comparison.current_seconds
+        );
+        assert_eq!(
+            contributions
+                .iter()
+                .map(|c| c.baseline_seconds)
+                .sum::<i64>(),
+            comparison.baseline_seconds
+        );
+        assert_eq!(
+            contributions.iter().map(|c| c.delta_seconds).sum::<i64>(),
+            change.supporting.delta_seconds.unwrap()
+        );
+        assert!(handoff(&Config::default(), &recorded, cutoff, None).is_none());
+        context
+            .domains
+            .retain(|(_, i)| i.started_at >= midnight(cutoff - Duration::days(7)).unwrap());
+        assert!(
+            change_patterns(&context, &Config::default(), &recorded, cutoff, None)
+                .unwrap()
+                .iter()
+                .all(|i| i.kind != InsightKind::ChangeDrivers)
+        );
+    }
     use super::*;
     use crate::{
         activity::Coverage,
         multitasking::{MultitaskingDay, MultitaskingSource},
         storage::{IntervalKind, TimelineInterval},
     };
+
+    #[test]
+    fn changes_reconcile_and_unknown_days_cannot_create_a_decline() {
+        let (mut context, cutoff) = fixture(1200);
+        let history = blocks(&context, context.scan_start, midnight(cutoff).unwrap()).unwrap();
+        let findings =
+            change_patterns(&context, &Config::default(), &history, cutoff, None).unwrap();
+        let change = findings
+            .iter()
+            .find(|i| i.kind == InsightKind::ChangeDrivers)
+            .unwrap();
+        assert_eq!(
+            change
+                .supporting
+                .contributions
+                .iter()
+                .map(|c| c.delta_seconds)
+                .sum::<i64>(),
+            change.supporting.delta_seconds.unwrap()
+        );
+        let comparison = change.supporting.comparison.as_ref().unwrap();
+        assert_eq!(comparison.current_dates.len(), 7);
+        assert!(
+            comparison
+                .baseline_dates
+                .iter()
+                .all(|d| d < &comparison.current_dates[0])
+        );
+        context.observation = Coverage::new(vec![(
+            midnight(cutoff - Duration::days(3)).unwrap(),
+            midnight(cutoff).unwrap(),
+        )]);
+        assert!(
+            change_patterns(&context, &Config::default(), &history, cutoff, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn return_loops_require_repeated_days_and_never_bridge_gaps() {
+        let date = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+        let mut items = Vec::new();
+        for n in 0..3 {
+            let d = date + Duration::days(n);
+            let start = midnight(d).unwrap() + 36000;
+            for offset in [0, 3600] {
+                for (app, a, b) in [
+                    ("editor", 0, 600),
+                    ("chat", 600, 660),
+                    ("editor", 660, 1260),
+                ] {
+                    items.push(Block {
+                        app: app.into(),
+                        start: start + offset + a,
+                        end: start + offset + b,
+                        date: d,
+                    });
+                }
+            }
+        }
+        assert!(return_loops(&Config::default(), &items, None).is_some());
+        for item in items.iter_mut().filter(|b| b.app == "chat") {
+            item.start += 1;
+        }
+        assert!(return_loops(&Config::default(), &items, None).is_none());
+    }
+
+    #[test]
+    fn clock_shift_requires_consistent_matched_days() {
+        let (mut context, cutoff) = fixture(600);
+        for i in &mut context.focus {
+            if i.started_at >= midnight(cutoff - Duration::days(7)).unwrap() {
+                i.started_at += 3600;
+                i.ended_at += 3600;
+            }
+        }
+        let history = blocks(&context, context.scan_start, midnight(cutoff).unwrap()).unwrap();
+        let findings =
+            change_patterns(&context, &Config::default(), &history, cutoff, None).unwrap();
+        let shift = findings
+            .iter()
+            .find(|i| i.kind == InsightKind::ScheduleShift)
+            .unwrap();
+        assert_eq!(shift.supporting.delta_seconds, Some(3600));
+    }
 
     fn fixture(recent: i64) -> (AnalysisContext, NaiveDate) {
         let cutoff = NaiveDate::from_ymd_opt(2026, 9, 21).unwrap();
@@ -460,6 +962,36 @@ mod tests {
                 .any(|i| i.kind == InsightKind::AppHandoff)
         );
     }
+    #[test]
+    fn recording_a_short_visit_does_not_lower_recurring_handoff_thresholds() {
+        let first = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        for seconds in [1, 10, 29, 30] {
+            let mut blocks = Vec::new();
+            for day in 0..3 {
+                let date = first + Duration::days(day);
+                for offset in [3600, 7200] {
+                    let at = midnight(date).unwrap() + offset;
+                    blocks.push(Block {
+                        app: "editor".into(),
+                        start: at,
+                        end: at + 60,
+                        date,
+                    });
+                    blocks.push(Block {
+                        app: "music".into(),
+                        start: at + 60,
+                        end: at + 60 + seconds,
+                        date,
+                    });
+                }
+            }
+            assert_eq!(
+                handoff(&Config::default(), &blocks, first + Duration::days(3), None).is_some(),
+                seconds >= 30
+            );
+        }
+    }
+
     #[test]
     fn title_fragments_merge_and_future_records_do_not_affect_history() {
         let (mut context, cutoff) = fixture(1200);

@@ -20,8 +20,8 @@ use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Parser)]
-#[command(name = "nagori")]
-#[command(about = "Measure focused and open application time on Hyprland/Omarchy")]
+#[command(name = "nagori", version)]
+#[command(about = "Measure focused and open application time on Hyprland")]
 pub struct Cli {
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
@@ -51,6 +51,33 @@ pub fn print_json<T: Serialize>(value: &T) -> Result<()> {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Read a bounded desktop activity graph from one SQLite snapshot.
+    Flow {
+        #[arg(long)]
+        from: chrono::NaiveDate,
+        #[arg(long)]
+        through: chrono::NaiveDate,
+        /// Replace attributed Zen foreground time with recorded site domains.
+        #[arg(long)]
+        zen_sites: bool,
+    },
+    /// Explicit separate discovery repository operations (versioned JSON).
+    Discovery(crate::discovery_cli::Command),
+    /// Optional local presentation, never analytical evidence.
+    Narration {
+        #[command(subcommand)]
+        action: crate::narration::Command,
+    },
+    /// Read bounded, versioned exploration data (JSON).
+    Explore {
+        #[command(subcommand)]
+        command: crate::explore::Command,
+    },
+    /// Read or atomically update dashboard tracking settings.
+    Settings {
+        #[command(subcommand)]
+        action: SettingsAction,
+    },
     /// Show today's app totals.
     Today,
     /// Show current week app totals.
@@ -241,6 +268,9 @@ pub fn summary_report(
     offset: i32,
     days: u32,
 ) -> Result<UsageReport> {
+    if lens == Lens::Life {
+        return report::usage_report_for_period(storage, steam, config, lens, offset);
+    }
     if lens == Lens::Day {
         return report::usage_report_for_period_with_days(
             storage,
@@ -763,7 +793,6 @@ pub async fn doctor(config: &Config, database: Option<&Path>) -> Result<()> {
         Ok(status) => {
             println!("Session idle: {}", status.idle);
             println!("Session locked: {}", status.locked);
-            println!("Session stay awake: {}", status.stay_awake);
             println!("Session audio playing: {}", status.audio_playing);
             println!("Session source: {}", status.source);
         }
@@ -1058,4 +1087,10 @@ mod tests {
         assert_eq!(purge_cutoff(None, None, true).unwrap(), None);
         assert!(purge_cutoff(Some("2026-01-01"), None, false).is_ok());
     }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SettingsAction {
+    Read,
+    Update,
 }
