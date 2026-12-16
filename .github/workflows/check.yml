@@ -17,15 +17,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Prepare Rust and Qt
         run: |
           rustup component add rustfmt clippy
+          # The offscreen Qt platform still links EGL and the keyboard libraries.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0 libdbus-1-3 libfontconfig1
           python -m pip install 'PySide6-Essentials>=6.8,<7'
       - name: Run checks
         run: NAGORI_PYTHON="$(command -v python)" packaging/dev/check.sh
