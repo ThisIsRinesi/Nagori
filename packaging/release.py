@@ -11,6 +11,8 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
+from install import PAYLOAD
+
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
 TARGET = "x86_64-unknown-linux-gnu"
@@ -72,19 +74,24 @@ def notices(packages, path):
 
 def assemble(metadata, root):
     binaries = Path(metadata["target_directory"]) / "release"
-    for directory in ("bin", "desktop", "docs"):
-        (root / directory).mkdir(parents=True)
-    for name in ("nagori", "nagorid"):
-        shutil.copy(binaries / name, root / "bin" / name)
-    for name in ("nagori", "LICENSE", "README.md", "docs/USAGE.md"):
-        shutil.copy(ROOT / name, root / name)
-    for module in (ROOT / "desktop").glob("*.py"):
-        if not module.name.startswith("test_"):
-            shutil.copy(module, root / "desktop")
+    for name in PAYLOAD:
+        if name == "THIRD-PARTY.txt":
+            continue
+        source = binaries / Path(name).name if name.startswith("bin/") else ROOT / name
+        if source.is_symlink() or not source.is_file():
+            raise ValueError(f"Expected regular release file {name}")
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(source, root / name)
     notices(metadata["packages"], root / "THIRD-PARTY.txt")
 
 
 def verify(root, version, home):
+    if not os.access(root / "install.sh", os.X_OK):
+        raise ValueError("Installer is not executable")
+    for name in ("install.sh", "nagori"):
+        check("sh", "-n", root / name)
+    for name in ("packaging/install.py", "packaging/linux/session.py"):
+        compile((root / name).read_bytes(), name, "exec")
     env = dict(
         os.environ,
         HOME=str(home),
@@ -143,6 +150,28 @@ window.close()
     )
 
 
+def check_archive(tar, name):
+    expected = {f"{name}/{path}" for path in PAYLOAD}
+    directories = {
+        str(parent) for path in expected for parent in Path(path).parents
+    } - {"."}
+    private = [os.fsencode(p) for p in (ROOT, Path.home()) if len(str(p)) > 1]
+    for entry in tar:
+        if entry.uid or entry.gid or entry.uname or entry.gname or entry.mode & 0o7022:
+            raise ValueError(f"Unsafe metadata for {entry.name}")
+        if entry.isdir() and entry.name in directories:
+            directories.remove(entry.name)
+            continue
+        if not entry.isfile() or entry.name not in expected:
+            raise ValueError(f"Unexpected archive member {entry.name}")
+        expected.remove(entry.name)
+        content = tar.extractfile(entry).read()
+        if any(marker in content for marker in private):
+            raise ValueError(f"Build-machine path in {entry.name}")
+    if expected:
+        raise ValueError(f"Missing release files {sorted(expected)}")
+
+
 def main():
     metadata = build()
     version = next(p["version"] for p in metadata["packages"] if p["name"] == "nagori")
@@ -158,6 +187,7 @@ def main():
                 entry = tar.gettarinfo(str(f), str(f.relative_to(folder)))
                 entry.uid = entry.gid = 0
                 entry.uname = entry.gname = ""
+                entry.mtime = 0
                 entry.mode = 0o755 if f.is_dir() or os.access(f, os.X_OK) else 0o644
                 if f.is_dir():
                     tar.addfile(entry)
@@ -166,6 +196,7 @@ def main():
                         tar.addfile(entry, stream)
         unpack = folder / "unpack test"
         with tarfile.open(archive) as tar:
+            check_archive(tar, name)
             tar.extractall(unpack, filter="data")
         verify(unpack / name, version, folder)
         checksum = hashlib.sha256(archive.read_bytes()).hexdigest()

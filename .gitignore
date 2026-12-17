@@ -4,6 +4,16 @@
 *.db
 *.db-shm
 *.db-wal
+*.db.lock
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite*-wal
+*.sqlite*-shm
+.env
+.env.*
+*.pem
+*.key
 /.codex
 /.agents
 

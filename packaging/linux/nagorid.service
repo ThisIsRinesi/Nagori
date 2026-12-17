@@ -1,0 +1,25 @@
+[Unit]
+Description=Nagori activity collector for Hyprland
+Documentation=https://github.com/ThisIsRinesi/Nagori
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=exec
+Environment=@DIRECTORIES@
+ExecStart=:@COMMAND@
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UnsetEnvironment=RUST_LOG RUST_BACKTRACE
+
+[Install]
+WantedBy=default.target

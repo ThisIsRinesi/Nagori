@@ -21,7 +21,7 @@ use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notification_v1::{Event as WaylandIdleNotificationEvent, ExtIdleNotificationV1},
     ext_idle_notifier_v1::ExtIdleNotifierV1,
 };
-use zbus::{Connection as ZbusConnection, Proxy, proxy::SignalStream, zvariant::OwnedFd};
+use zbus::{Connection as ZbusConnection, Proxy, proxy::SignalStream, wire::OwnedFd};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStatus {

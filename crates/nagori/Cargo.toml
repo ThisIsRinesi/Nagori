@@ -1,6 +1,6 @@
 [package]
 name = "nagori"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "MIT"
 description = "Explore Linux activity history with a standalone desktop viewer and Hyprland collector."
@@ -14,18 +14,18 @@ clap = { version = "4.5.53", features = ["derive"] }
 csv = "1.4.0"
 dirs = "6.0.0"
 futures-util = "0.3.31"
-rusqlite = { version = "0.40.1", features = ["bundled", "functions", "backup", "hooks"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "functions", "backup", "hooks"] }
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.145"
+serde_json = "1.0.157"
 sha2 = "0.10.9"
-tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time", "fs"] }
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time", "fs"] }
 toml = "0.9.8"
 toml_edit = "0.25.13"
 tracing = "0.1.43"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 wayland-client = "0.31.11"
 wayland-protocols = { version = "0.32.9", features = ["client", "staging"] }
-zbus = { version = "5.12.0", default-features = false, features = ["tokio"] }
+zbus = { version = "6.6.0", default-features = false, features = ["tokio", "proxy"] }
 
 [dev-dependencies]
 tempfile = "3.23.0"

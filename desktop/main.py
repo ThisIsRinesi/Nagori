@@ -332,6 +332,7 @@ class Window(QWidget):
         body.addWidget(self.coverage)
         self.popup = QMenu(self)
         self.popup.setStyleSheet("QMenu {menu-scrollable:1;}")
+        self.waiting_for_database = False
         self.refresh = QTimer(self)
         self.refresh.setInterval(60000)
         self.refresh.timeout.connect(self.refresh_current)
@@ -659,6 +660,10 @@ class Window(QWidget):
             self.reader = None
 
     def refresh_current(self):
+        if self.waiting_for_database:
+            if self.isVisible() and not self.reader and self.args.database.is_file():
+                self.load()
+            return
         if (
             self.offset == 0
             and self.isVisible()
@@ -672,6 +677,8 @@ class Window(QWidget):
 
     def load(self, quiet=False, *, keep_selection=False, travel=0):
         self.travel = travel
+        self.waiting_for_database = False
+        self.refresh.stop()
         self.cancel()
         if self.offset == 0 and self.anchor != date.today():
             self.anchor = date.today()
@@ -723,8 +730,13 @@ class Window(QWidget):
                 )
             elif not self.args.database.exists():
                 self.fail(
-                    "No activity database found. Start nagorid in a Hyprland session, then press F5."
+                    "No activity database yet.\n\n"
+                    "Run ./install.sh from the release folder to set up recording in Hyprland.\n"
+                    "Already installed? Check systemctl --user status nagorid.service.\n\n"
+                    "Nagori will refresh when your history appears."
                 )
+                self.waiting_for_database = True
+                self.refresh.start(5000)
             else:
                 self.fail(
                     "Couldn’t read activity. Check the configuration and database, then press F5."
@@ -746,15 +758,29 @@ class Window(QWidget):
         self.content.setVisible(bool(data.total))
         if not data.total:
             self.picked = None
-            self.notice.setText(
-                "No recorded focus" if data.observed else "No tracking coverage"
-            )
-            self.refresh.start()
+            if self.offset == 0 and data.tracker == "reporting":
+                self.notice.setText(
+                    "Recording has started. Your first visit will appear here shortly."
+                )
+            elif self.offset == 0 and data.tracker in (
+                "never-seen",
+                "stale",
+                "stopped",
+                "disconnected",
+            ):
+                self.notice.setText(
+                    "Waiting for activity from Hyprland.\nCheck systemctl --user status nagorid.service or press F5 to refresh."
+                )
+            else:
+                self.notice.setText(
+                    "No recorded focus" if data.observed else "No tracking coverage"
+                )
+            self.refresh.start(10000 if self.offset == 0 else 60000)
             return
         if self.picked:
             self.picked = next((a for a in data.apps if a.key == self.picked.key), None)
         self.draw(reset=not quiet)
-        self.refresh.start()
+        self.refresh.start(60000)
 
     def pick(self, key):
         if not self.history:
@@ -995,6 +1021,7 @@ if __name__ == "__main__":
     app = QApplication(sys.argv[:1])
     app.setStyle("Fusion")
     app.setApplicationName("Nagori")
+    app.setDesktopFileName("io.github.ThisIsRinesi.Nagori")
     app.setFont(font(14))
     window = Window(args)
     window.show()

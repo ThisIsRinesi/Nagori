@@ -540,7 +540,7 @@ impl Storage {
             }
             let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .with_context(|| format!("failed to open database {} read-only", path.display()))?;
-            let storage = Self {
+            let mut storage = Self {
                 conn,
                 path,
                 exclusive_lock: None,

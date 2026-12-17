@@ -1,5 +1,19 @@
 # Using Nagori
 
+## Installation and recording
+
+From a verified release directory, run `./install.sh` without sudo and confirm recording. Use `./install.sh --viewer-only` to install the frontend and CLI without managing a collector. For unattended setup, `./install.sh --yes` confirms the recording prompt. The installer checks dependencies and leaves system packages alone. If using a virtual environment, set `NAGORI_PYTHON` to its Python executable during setup and keep that environment available.
+
+The app menu entry opens **Nagori**. Its desktop actions open Bloom or Replay directly. If your launcher is text-based, use `~/.local/bin/nagori-viewer`. The reporting command is `~/.local/bin/nagori-cli`. Setup copies the application into `$XDG_DATA_HOME/nagori-standalone`, separate from the history database, and places the desktop entry and icon in the XDG applications and icon directories.
+
+The user service `nagorid.service` waits for a Hyprland session and starts the collector with the current compositor and Wayland display. With multiple Hyprland sessions it uses the user manager’s matching signature, or waits for a single unambiguous session. The viewer never starts the collector itself.
+
+- Use `~/.local/bin/nagori-setup --status` for the installation location and service status. The service can be active while waiting for Hyprland. Open the viewer menu to check whether the tracker is reporting. See recent service messages with `journalctl --user -u nagorid.service -n 30`.
+- To stop or resume recording for this session, use `systemctl --user stop nagorid.service` or `systemctl --user start nagorid.service`. To disable or enable recording across logins, use `systemctl --user disable --now nagorid.service` or `systemctl --user enable --now nagorid.service`.
+- If a database writer or an active or enabled `nagori.service` or `nagorid.service` is detected on first install, setup leaves it alone. Manage that collector with its original tools. Back up history before switching. Never run two collectors on the same database.
+- Upgrade by running the new release’s installer. Setup checks the installed files against its receipt and refuses conflicting or locally edited files. It preserves the managed service’s enabled and running states.
+- Use `~/.local/bin/nagori-setup --uninstall` to remove the managed service, application and shortcuts. The database, configuration and unrelated installations remain in place.
+
 ## Follow the day
 
 Run `./nagori` to see today, or supply `--date YYYY-MM-DD` for a previous local day. Day, Week, Month and Year span 1, 7, 30 and 365 local dates respectively. Today ends at report time. Use the arrows or Alt+Left and Alt+Right to step by a whole period.
@@ -88,6 +102,8 @@ Each arc is divided among its neighbours by their share of switches in both dire
 ## Data and privacy
 
 The viewer uses `$XDG_DATA_HOME/nagori/nagori.db` and `$XDG_CONFIG_HOME/nagori/config.toml`. Defaults are `~/.local/share` and `~/.config` for the respective roots. Explicit paths override them. Missing configuration uses built-in defaults. Missing or incompatible activity data produces a message.
+
+The installer runs as your user and asks before enabling a new collector. The managed service uses a private file creation mask and runs without gaining new privileges. The collector restricts database permissions to the owner. History is stored locally in SQLite without application-level encryption. Treat backups, reports and screenshots as private. Uninstalling leaves your history on disk.
 
 The viewer asks for app identities, durations, coverage, tracker state and switch counts. Single-day flow reports also include a visits list when available. Each entry contains the app index and start and exclusive end times in Unix seconds. The graph report excludes window titles and full URLs. Only `flow --zen-sites` requests Zen domains. Its site rows use a `zen-site:` key prefix and a null open duration. App names, domains and timing can reveal private activity. The viewer makes no model requests. Optional CLI narration is disabled by default.
 

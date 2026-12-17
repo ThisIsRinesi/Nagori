@@ -1,0 +1,21 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Nagori
+GenericName=Activity history
+Comment=Explore your time in apps and websites
+Exec=@VIEWER@
+Icon=io.github.ThisIsRinesi.Nagori
+Terminal=false
+Categories=Utility;Qt;
+Keywords=history;activity;time;timeline;
+StartupWMClass=Nagori
+Actions=Bloom;Replay;
+
+[Desktop Action Bloom]
+Name=Open Bloom
+Exec=@VIEWER@ --view bloom
+
+[Desktop Action Replay]
+Name=Open Replay
+Exec=@VIEWER@ --view replay
