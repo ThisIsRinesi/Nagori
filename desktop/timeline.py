@@ -1,6 +1,6 @@
 """A centred streamgraph, shared across all the views."""
 
-from PySide6.QtCore import Qt, QPointF, QRectF, Signal, QVariantAnimation
+from PySide6.QtCore import QTimer, Qt, QPointF, QRectF, Signal, QVariantAnimation
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QWidget
 
@@ -42,6 +42,8 @@ class Times(QWidget):
         self.history = self.cursor = self.cache = None
         self.replay = self.bloom = False
         self.head = None
+        self.settled = QTimer(self, singleShot=True, interval=100)
+        self.settled.timeout.connect(self.settle_size)
         self.spot = self.former = None
         self.focus = tween(self, 185, lambda _: self.update())
         self.outlines = {}
@@ -64,8 +66,14 @@ class Times(QWidget):
 
     def follow(self, position):
         if (self.replay or self.bloom) and self.isVisible():
+            old = self.head
             self.head = position
-            self.update()
+            if old is None:
+                self.update()
+            else:
+                dx = self.width() / len(self.bars)
+                x1, x2 = sorted((old * dx, position * dx))
+                self.update(int(x1) - 7, 0, int(x2 - x1) + 15, self.height() - 20)
 
     def settle(self):
         self.focus.stop()
@@ -150,14 +158,14 @@ class Times(QWidget):
 
     def mouseDoubleClickEvent(self, event):
         if (
-            self.bloom
+            (self.bloom or self.replay)
             and self.history.lens != "Day"
             and event.button() == Qt.MouseButton.LeftButton
         ):
             self.drill.emit(self.index(event) + self.low)
 
     def mouseMoveEvent(self, event):
-        if self.bloom and event.buttons() & Qt.MouseButton.LeftButton:
+        if (self.replay or self.bloom) and event.buttons() & Qt.MouseButton.LeftButton:
             self.seek.emit(event.position().x() / self.width() * len(self.bars))
         index = self.index(event)
         if index != self.cursor:
@@ -171,8 +179,13 @@ class Times(QWidget):
         self.update()
 
     def resizeEvent(self, event):
+        if self.cache is not None:
+            self.settled.start()
+
+    def settle_size(self):
         self.cache = None
         self.outlines.clear()
+        self.update()
 
     def flow(self, p, mid, dx):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -221,6 +234,14 @@ class Times(QWidget):
                 canvas = QPainter(self.cache)
                 self.flow(canvas, mid, dx)
                 canvas.end()
+            if self.settled.isActive() and self.cache.size() != self.size() * ratio:
+                p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                p.drawPixmap(self.rect(), self.cache)
+                self.labels(p, dx, w)
+                if self.head is not None:
+                    self.paint_head(p, dx, mid)
+                p.end()
+                return
             if self.sweep.state() == QVariantAnimation.State.Running:
                 u = self.sweep.currentValue()
                 edge = (w + 150) * u - 75
@@ -248,6 +269,14 @@ class Times(QWidget):
                     p.setOpacity(strength)
                     p.fillPath(self.outlines[key], QColor(self.colors[key]))
             p.restore()
+        if event.rect().bottom() >= self.height() - 19:
+            self.labels(p, dx, w)
+        if self.head is not None:
+            self.paint_head(p, dx, mid)
+        if self.cursor is not None:
+            self.paint_cursor(p, dx, mid)
+
+    def labels(self, p, dx, w):
         p.setFont(font(11, 500, MONO))
         last = -100
         for i in range(len(self.bars)):
@@ -263,22 +292,24 @@ class Times(QWidget):
                 last = x
                 p.setPen(QColor(ink.muted))
                 p.drawText(QPointF(x, self.height() - 5), label)
-        if (self.replay or self.bloom) and self.head is not None:
-            x = min(self.width() - 3, max(3, self.head * dx))
-            p.fillRect(QRectF(0, 0, x, 2 * mid), alpha(ink.base, 64))
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            p.setPen(QPen(QColor(ink.text), 2))
-            p.drawLine(QPointF(x, 3), QPointF(x, 2 * mid - 3))
-            p.setBrush(QColor(ink.text))
-            p.drawEllipse(QPointF(x, 4), 3, 3)
-        if self.cursor is not None:
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            i = self.cursor
-            x = (i + 0.5) * dx
-            height = (mid - 5) * sum(series[i] for series in self.heights().values())
-            p.fillRect(QRectF(x - dx / 2, 0, dx, mid * 2), alpha(ink.text, 20))
-            p.setPen(QPen(QColor(ink.text), 1.4))
-            p.drawLine(QPointF(x, 0), QPointF(x, mid * 2))
-            p.setBrush(QColor(ink.base))
-            for y in (mid - height, mid + height):
-                p.drawEllipse(QPointF(x, y), 3.5, 3.5)
+
+    def paint_head(self, p, dx, mid):
+        x = min(self.width() - 3, max(3, self.head * dx))
+        p.fillRect(QRectF(0, 0, x, 2 * mid), alpha(ink.base, 64))
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(ink.text), 2))
+        p.drawLine(QPointF(x, 3), QPointF(x, 2 * mid - 3))
+        p.setBrush(QColor(ink.text))
+        p.drawEllipse(QPointF(x, 4), 3, 3)
+
+    def paint_cursor(self, p, dx, mid):
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        i = self.cursor
+        x = (i + 0.5) * dx
+        height = (mid - 5) * sum(series[i] for series in self.heights().values())
+        p.fillRect(QRectF(x - dx / 2, 0, dx, mid * 2), alpha(ink.text, 20))
+        p.setPen(QPen(QColor(ink.text), 1.4))
+        p.drawLine(QPointF(x, 0), QPointF(x, mid * 2))
+        p.setBrush(QColor(ink.base))
+        for y in (mid - height, mid + height):
+            p.drawEllipse(QPointF(x, y), 3.5, 3.5)

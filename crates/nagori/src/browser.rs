@@ -327,20 +327,49 @@ pub fn normalize_domain(value: &str) -> Option<String> {
     Some(host.to_string())
 }
 
+const SITE_NAMES: &[(&str, &str)] = &[
+    ("youtube.com", "YouTube"),
+    ("youtu.be", "YouTube"),
+    ("github.com", "GitHub"),
+    ("chatgpt.com", "ChatGPT"),
+    ("chat.openai.com", "ChatGPT"),
+    ("protondb.com", "ProtonDB"),
+    ("discord.com", "Discord"),
+    ("reddit.com", "Reddit"),
+    ("twitch.tv", "Twitch"),
+];
+
+/// Short labels for the desktop. The full host stays in the app key.
+/// Preserve subdomains because they represent separate entries in Flow.
+pub(crate) fn desktop_site_label(host: &str) -> String {
+    if let Some((_, name)) = SITE_NAMES.iter().find(|(domain, _)| host == *domain) {
+        return (*name).to_string();
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return host.to_string();
+    }
+    let Some((stem, suffix)) = host.rsplit_once('.') else {
+        return host.to_string();
+    };
+    // Common two-part country suffixes, such as co.uk and com.au.
+    let stem = match stem.rsplit_once('.') {
+        Some((base, "ac" | "co" | "com" | "edu" | "go" | "gov" | "net" | "org"))
+            if suffix.len() == 2 && !base.is_empty() =>
+        {
+            base
+        }
+        _ => stem,
+    };
+    let mut chars = stem.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => host.to_string(),
+    }
+}
+
 fn display_site(host: &str) -> String {
     let host = host.strip_prefix("www.").unwrap_or(host);
-    let known = [
-        ("youtube.com", "YouTube"),
-        ("youtu.be", "YouTube"),
-        ("github.com", "GitHub"),
-        ("chatgpt.com", "ChatGPT"),
-        ("chat.openai.com", "ChatGPT"),
-        ("protondb.com", "ProtonDB"),
-        ("discord.com", "Discord"),
-        ("reddit.com", "Reddit"),
-        ("twitch.tv", "Twitch"),
-    ];
-    if let Some((_, label)) = known.iter().find(|(suffix, _)| host.ends_with(suffix)) {
+    if let Some((_, label)) = SITE_NAMES.iter().find(|(suffix, _)| host.ends_with(suffix)) {
         return (*label).to_string();
     }
     host.split('.')
@@ -418,6 +447,22 @@ mod tests {
         assert_eq!(rows[0].site.as_deref(), Some("github.com"));
         assert_eq!(rows[0].title, "");
         assert_eq!(rows[0].source, BrowserActivitySource::Domain);
+    }
+
+    #[test]
+    fn desktop_site_names_preserve_identity_and_strip_endings() {
+        for (host, name) in [
+            ("example.com", "Example"),
+            ("example.dev", "Example"),
+            ("books.co.uk", "Books"),
+            ("news.example.com.au", "News.example"),
+            ("github.com", "GitHub"),
+            ("notgithub.com", "Notgithub"),
+            ("my-site.net", "My-site"),
+            ("127.0.0.1", "127.0.0.1"),
+        ] {
+            assert_eq!(super::desktop_site_label(host), name);
+        }
     }
 
     #[test]

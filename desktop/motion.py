@@ -1,8 +1,18 @@
 """Short, interruptible transitions for the desktop viewer."""
 
 import re
+from time import monotonic
+from shiboken6 import isValid
 from math import pi, sin
-from PySide6.QtCore import QEasingCurve, QPointF, QRectF, Qt, QVariantAnimation
+from PySide6.QtCore import (
+    QEvent,
+    QTimer,
+    QEasingCurve,
+    QPointF,
+    QRectF,
+    Qt,
+    QVariantAnimation,
+)
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPolygonF, QPen
 from PySide6.QtWidgets import QLabel, QSizePolicy, QWidget, QPushButton
 
@@ -462,3 +472,67 @@ class Changeover(QWidget):
                     p.drawPolyline(
                         QPolygonF([a + (b - a) * f for a, b in zip(edge, base)])
                     )
+
+
+class FrameClock(QTimer):
+    """Pace continuous animation with the screen and suspend on loss of exposure."""
+
+    def __init__(self, widget):
+        super().__init__(widget)
+        self.setTimerType(Qt.TimerType.PreciseTimer)
+        self.handle = None
+        self.obscured = False
+        self.monitor = None
+        self.wanted = False
+        self.timeout.connect(self.schedule)
+        self.set_rate(60)
+
+    def set_rate(self, hz):
+        self.period = 1000 / min(144, max(24, hz or 60))
+        self.deadline = monotonic() * 1000 + self.period
+        self.setInterval(round(self.period))
+
+    def schedule(self):
+        now = monotonic() * 1000
+        self.deadline += self.period
+        if self.deadline <= now:
+            self.deadline = now + self.period
+        delay = max(1, round(self.deadline - now))
+        if delay != self.interval():
+            self.setInterval(delay)
+
+    def screen_changed(self, screen):
+        if screen != self.monitor:
+            if self.monitor and isValid(self.monitor):
+                self.monitor.refreshRateChanged.disconnect(self.set_rate)
+            self.monitor = screen
+            if screen:
+                screen.refreshRateChanged.connect(self.set_rate)
+        self.set_rate(screen.refreshRate() if screen else 60)
+
+    def start(self):
+        self.wanted = True
+        handle = self.parent().window().windowHandle()
+        if handle and handle != self.handle:
+            self.handle = handle
+            handle.installEventFilter(self)
+            handle.screenChanged.connect(self.screen_changed)
+            self.screen_changed(handle.screen())
+        self.sync()
+
+    def stop(self):
+        self.wanted = False
+        super().stop()
+
+    def sync(self):
+        if not self.wanted or self.obscured:
+            super().stop()
+        elif not self.isActive():
+            self.deadline = monotonic() * 1000 + self.period
+            super().start()
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Expose:
+            self.obscured = not watched.isExposed()
+            self.sync()
+        return False

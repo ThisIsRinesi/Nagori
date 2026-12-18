@@ -61,6 +61,13 @@ pub enum Commands {
         #[arg(long)]
         zen_sites: bool,
     },
+    /// Revisit recorded moments in the year ending on a local date.
+    Memories {
+        #[arg(long)]
+        through: chrono::NaiveDate,
+        #[arg(long)]
+        zen_sites: bool,
+    },
     /// Explicit separate discovery repository operations (versioned JSON).
     Discovery(crate::discovery_cli::Command),
     /// Optional local presentation, never analytical evidence.
@@ -1092,5 +1099,7 @@ mod tests {
 #[derive(Debug, Subcommand)]
 pub enum SettingsAction {
     Read,
+    /// List recorded application identities, including those hidden in reports.
+    Visibility,
     Update,
 }

@@ -1,7 +1,7 @@
 """Nagori desktop viewer for local app activity."""
 
 import argparse
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -30,11 +30,24 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QLayout,
     QMenu,
+    QToolTip,
     QStackedWidget,
     QButtonGroup,
 )
 
-from history import History, PERIODS, period, date_label, duration, open_label
+from preferences import Preferences
+from settings_panel import SettingsPanel
+from reports import Days
+from calendar_view import Month, DateButton
+from history import (
+    AppColors,
+    History,
+    PERIODS,
+    period,
+    date_label,
+    duration,
+    open_label,
+)
 from connections import Connections
 from timeline import Times
 from theme import ink, font, detect, DEFAULT
@@ -43,6 +56,7 @@ from sky import NightSky
 from bloom import Bloom
 from motion import Changeover, Metric, Selector, Tab, Caption
 from replay import Replay
+from memories import Memories
 
 VIEWS = {
     "Connections": Connections,
@@ -53,12 +67,16 @@ VIEWS = {
     "Replay": Replay,
 }
 
+TABS = (*VIEWS, "Memories")
+
 
 def stylesheet():
     return Template("""
 QWidget#window, QScrollArea, QWidget#page, QWidget#stage {background:$base; border:0;}
 QLabel {background:transparent; color:$text;}
 QLabel[muted="true"] {color:$muted;}
+QPushButton#date {padding:4px 0;color:$text;}
+QPushButton#date:hover {color:$accent;}
 QPushButton#scope {text-align:left;padding:4px 0px;color:$secondary;}
 QPushButton#scope:hover {color:$text;}
 QPushButton {border:0;background:transparent;color:$secondary;padding:6px 8px;border-radius:6px;}
@@ -127,16 +145,24 @@ def symbol(name):
             p.drawEllipse(QPointF(12, 12), 2.5, 2.5)
             p.drawArc(QRectF(5, 5, 14, 14), 90 * 16, 70 * 16)
             p.drawArc(QRectF(5, 5, 14, 14), 270 * 16, 70 * 16)
-        elif name == "Options":
-            for x in (5, 12, 19):
-                p.drawEllipse(QPointF(x, 12), 0.65, 0.65)
+        elif name == "Memories":
+            for start in (5, 12, 19):
+                path = QPainterPath(QPointF(start - 3, 12))
+                path.quadTo(start, 2, start + 3, 12)
+                path.quadTo(start, 22, start - 3, 12)
+                p.drawPath(path)
+        elif name == "Settings":
+            for y, x in ((6, 9), (12, 16), (18, 7)):
+                p.drawLine(QPointF(3, y), QPointF(x - 2, y))
+                p.drawEllipse(QPointF(x, y), 2, 2)
+                p.drawLine(QPointF(x + 2, y), QPointF(21, y))
         else:
             x = 9 if name == "Previous" else 15
             for y in (6, 18):
                 p.drawLine(QPointF(x, 12), QPointF(24 - x, y))
     p.end()
     icon = QIcon(pix)
-    if name in VIEWS:
+    if name in TABS:
         for mode, state, tone in (
             (QIcon.Mode.Normal, QIcon.State.Off, ink.secondary),
             (QIcon.Mode.Normal, QIcon.State.On, ink.colors[0]),
@@ -185,8 +211,23 @@ class Window(QWidget):
     def __init__(self, args):
         super().__init__()
         self.args = args
-        self.zen_sites = args.zen_sites
-        self.follow_colors = not args.builtin_colors
+        self.preferences = getattr(args, "preferences", None)
+        saved = self.preferences.read() if self.preferences else {}
+        self.save_failed = False
+        self.zen_sites = args.zen_sites or saved.get("zen_sites", False)
+        self.follow_colors = not (
+            args.builtin_colors or saved.get("builtin_colors", False)
+        )
+        self.motion_choice = saved.get("reduce_motion", False)
+        self.system_reduced = False
+        self.days = Days(self)
+        self.colors = AppColors()
+        self.moment = None
+        self.return_range = None
+        self.memory_return = None
+        self.memory_position = (0, None)
+        self.source_at = None
+        self.before_album = None
         ink.apply(detect() if self.follow_colors else DEFAULT)
         self.color_timer = QTimer(self)
         self.color_timer.setInterval(5000)
@@ -197,7 +238,7 @@ class Window(QWidget):
         self.anchor = date.today()
         self.offset = (args.date - self.anchor).days if args.date else 0
         self.reader = self.history = self.picked = None
-        self.reduced = args.reduce_motion
+        self.reduced = args.reduce_motion or self.motion_choice
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setFocus()
         self.setObjectName("window")
@@ -216,11 +257,14 @@ class Window(QWidget):
         self.brand = label("Nagori", 20, ink.text, 700)
         self.prev = action("Previous", lambda: self.move_period(-1), True)
         self.next = action("Next", lambda: self.move_period(1), True)
-        self.date_text = label("", 15)
-        self.date_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.date_text = DateButton()
+        self.month = Month(self)
+        self.date_text.clicked.connect(self.browse_dates)
+        self.date_text.travel.connect(self.move_period)
         self.lenses = action("Day  ⌄", self.period_menu)
         self.lenses.setFont(font(14, 600))
-        self.options = action("Options", self.menu, True)
+        self.options = action("Settings", self.menu, True)
+        self.options.setToolTip("Settings    Ctrl+,")
         self.header.addWidget(self.mark)
         self.header.addWidget(self.brand)
         self.header.addStretch(1)
@@ -244,6 +288,10 @@ class Window(QWidget):
         self.notice.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.notice.setWordWrap(True)
         self.body.addWidget(self.notice)
+        self.album = Memories()
+        self.album.hide()
+        self.album.replay.connect(self.open_memory)
+        self.body.addWidget(self.album, 1)
         self.content = QWidget()
         self.body.addWidget(self.content)
         body = QVBoxLayout(self.content)
@@ -286,8 +334,11 @@ class Window(QWidget):
         controls.setSpacing(2)
         self.buttons = QButtonGroup(self)
         self.charts = QStackedWidget()
-        self.view = args.view
-        for i, (name, cls) in enumerate(VIEWS.items()):
+        self.start_view = saved.get("start_view", "")
+        self.view = args.view or self.start_view or saved.get("view", "Replay")
+        if self.view == "Memories":
+            self.lens = "Day"
+        for i, name in enumerate(TABS):
             tab = Tab(name, self.selector)
             tab.clicked.connect(lambda checked=False, view=name: self.choose_view(view))
             tab.setIcon(symbol(name))
@@ -298,12 +349,7 @@ class Window(QWidget):
             tab.setToolTip(f"{name}    {i + 1}")
             self.buttons.addButton(tab, i)
             controls.addWidget(tab)
-            chart = cls()
-            chart.pick.connect(self.pick)
-            chart.preview.connect(self.describe)
-            self.charts.addWidget(chart)
-        self.charts.setCurrentIndex(list(VIEWS).index(self.view))
-        self.selector.select(self.buttons.checkedButton(), False)
+        self.create_charts()
         self.transition = Changeover(self.stage)
         self.period_change = Changeover(self.scroll.viewport())
         stage.addWidget(self.charts, 1)
@@ -316,15 +362,6 @@ class Window(QWidget):
         self.caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.caption.setFixedHeight(32)
         body.addWidget(self.caption)
-        self.times = Times()
-        self.player = self.charts.widget(list(VIEWS).index("Replay"))
-        self.player.playhead.connect(self.times.follow)
-        self.charts.widget(list(VIEWS).index("Bloom")).playhead.connect(
-            self.times.follow
-        )
-        self.times.seek.connect(lambda position: self.graph.seek(position))
-        self.times.inspect.connect(self.inspect)
-        self.times.drill.connect(self.open_day)
         body.addWidget(self.times)
         self.coverage = label("", 12, ink.muted)
         self.coverage.setWordWrap(True)
@@ -338,11 +375,21 @@ class Window(QWidget):
         self.refresh.timeout.connect(self.refresh_current)
         self.shortcuts = []
         for key, fn in [
-            ("F5", self.load),
+            ("F5", self.reload),
+            ("Ctrl+G", self.browse_dates),
+            ("Alt+Up", self.back),
             ("Z", lambda: self.toggle_zen(not self.zen_sites)),
             ("Left", lambda: self.step(-1)),
             ("P", self.toggle_playback),
-            ("R", lambda: self.playback(self.player.surprise)),
+            (
+                "R",
+                lambda: (
+                    self.album.surprise()
+                    if self.view == "Memories"
+                    else self.playback(self.player.surprise)
+                ),
+            ),
+            ("M", lambda: self.choose_view("Memories")),
             ("Right", lambda: self.step(1)),
             ("Esc", lambda: self.pick(None)),
             ("Alt+Left", lambda: self.move_period(-1)),
@@ -350,24 +397,88 @@ class Window(QWidget):
             ("Ctrl+K", self.app_menu),
             *[
                 (str(i), lambda v=name: self.choose_view(v))
-                for i, name in enumerate(VIEWS, 1)
+                for i, name in enumerate(TABS, 1)
             ],
             ("Space", lambda: self.change_motion(not self.reduced)),
         ]:
             self.shortcuts.append(QShortcut(QKeySequence(key), self, activated=fn))
+        for key in ("Return", "Enter"):
+            self.shortcuts.append(
+                QShortcut(
+                    QKeySequence(key), self.album, activated=self.album.play_current
+                )
+            )
+        self.panel = SettingsPanel(self, TABS)
+        self.settings_key = QShortcut(QKeySequence("Ctrl+,"), self, activated=self.menu)
         hints = QApplication.styleHints()
         access = hints.accessibility() if hasattr(hints, "accessibility") else None
         if hasattr(access, "motionPreference"):
             access.motionPreferenceChanged.connect(self.system_motion)
             self.system_motion(access.motionPreference())
         self.selector.motion(self.reduced)
+        self.graph.motion(self.reduced)
         self.load()
+
+    def create_charts(self):
+        for name in VIEWS:
+            chart = VIEWS[name]()
+            chart.pick.connect(self.pick)
+            chart.preview.connect(self.describe)
+            self.charts.addWidget(chart)
+        self.charts.setCurrentIndex(
+            list(VIEWS).index(self.view if self.view in VIEWS else "Replay")
+        )
+        self.selector.select(self.buttons.checkedButton(), False)
+        self.times = Times()
+        self.player = self.charts.widget(list(VIEWS).index("Replay"))
+        self.player.playhead.connect(self.times.follow)
+        self.charts.widget(list(VIEWS).index("Bloom")).playhead.connect(
+            self.times.follow
+        )
+        self.times.seek.connect(self.seek)
+        self.times.inspect.connect(self.inspect)
+        self.times.drill.connect(self.open_day)
+
+    def discard_reports(self):
+        # A chart may retain a previous report in its playback queue, motion
+        # frames or cached artwork, even when another chart is on screen.
+        self.finish_motion()
+        self.content.hide()
+        self.album.hide()
+        self.album.clear()
+        self.history = self.picked = self.moment = None
+        self.colors = AppColors()
+        self.popup.hide()
+        self.popup.clear()
+        QToolTip.hideText()
+        self.scope.setText("All applications  ⌄")
+        self.scope.setToolTip("")
+        self.caption.clear()
+        self.caption.old = ""
+        self.caption.setToolTip("")
+        while self.charts.count():
+            chart = self.charts.widget(0)
+            self.charts.removeWidget(chart)
+            chart.deleteLater()
+        old = self.times
+        self.create_charts()
+        self.content.layout().replaceWidget(old, self.times)
+        old.hide()
+        old.deleteLater()
+        self.graph.motion(self.reduced)
 
     @property
     def graph(self):
         return self.charts.currentWidget()
 
+    def seek(self, position):
+        if self.history and self.history.total:
+            self.graph.seek(position)
+
     def step(self, delta):
+        if self.view == "Memories":
+            self.album.step(delta)
+            return
         if self.view in ("Replay", "Bloom") and self.history and self.history.total:
             self.graph.change(delta)
 
@@ -379,9 +490,87 @@ class Window(QWidget):
         if self.view == "Replay" and self.history and self.history.total:
             action()
 
+    def remember(self, key, value):
+        if self.preferences:
+            self.save_failed = not self.preferences.save(key, value)
+
+    def remember_moment(self):
+        if self.history and self.history.total and self.view in ("Replay", "Bloom"):
+            mark = self.times.head
+            if (
+                self.view == "Bloom"
+                and self.graph.seek_mark is None
+                and not self.graph.unfolding
+                and self.graph.shown == len(self.graph.events)
+            ):
+                return
+            if (
+                self.view == "Replay"
+                and self.graph.playing
+                and not self.graph.index
+                and self.graph.elapsed < 0.12
+            ):
+                self.moment = None
+            elif mark is not None and (mark > 0 or not self.graph.playing):
+                self.moment = (mark, self.graph.playing)
+
+    def resume_moment(self):
+        if not self.moment or not self.history or not self.history.total:
+            return
+        mark, playing = self.moment
+        if self.view == "Replay":
+            self.player.playing = playing and not self.reduced
+            self.player.seek(mark)
+            self.player.blend = 1
+            self.player.sync_clock()
+        elif self.view == "Bloom":
+            self.graph.resume(mark, playing)
+        else:
+            self.times.head = mark
+
+    def open_memory(self, day, at):
+        self.memory_return = (self.lens, self.offset, self.anchor, self.album.position())
+        self.source_at = at
+        self.view = "Replay"
+        self.charts.setCurrentIndex(TABS.index("Replay"))
+        self.graph.motion(self.reduced)
+        self.player.playing = not self.reduced
+        self.activate_tab("Replay")
+        self.go_day(day)
+
+    def activate_tab(self, name):
+        button = self.buttons.button(TABS.index(name))
+        button.setChecked(True)
+        self.selector.select(button, not self.reduced)
+
     def choose_view(self, name):
         if name == self.view:
             return
+        self.remember("view", name)
+        if name == "Memories" or self.view == "Memories":
+            self.activate_tab(name)
+            self.source_at = None
+            if name == "Memories":
+                self.memory_position = (0, None)
+                if self.memory_return:
+                    self.lens, self.offset, self.anchor, self.memory_position = (
+                        self.memory_return
+                    )
+                    self.memory_return = None
+                else:
+                    self.before_album = (self.lens, self.offset, self.anchor)
+                    self.offset *= PERIODS[self.lens]
+                    self.lens = "Day"
+            else:
+                self.charts.setCurrentIndex(TABS.index(name))
+                self.graph.motion(self.reduced)
+                if self.before_album:
+                    self.lens, self.offset, self.anchor = self.before_album
+                    self.before_album = None
+            self.view = name
+            self.load()
+            return
+        self.remember_moment()
         animate = self.content.isVisible() and not self.reduced
         index = list(VIEWS).index(name)
         direction = 1 if index > self.charts.currentIndex() else -1
@@ -398,6 +587,7 @@ class Window(QWidget):
         self.charts.setCurrentIndex(index)
         self.graph.motion(self.reduced)
         self.draw(reset=False, animate=animate)
+        self.resume_moment()
         if animate and not interrupted:
             # The still frame at the end of a morph needs the new values immediately.
             for metric in (self.total, self.count):
@@ -419,18 +609,31 @@ class Window(QWidget):
         self.scroll.verticalScrollBar().setValue(0)
 
     def system_motion(self, pref):
-        self.change_motion(pref == Qt.MotionPreference.ReducedMotion)
+        self.system_reduced = pref == Qt.MotionPreference.ReducedMotion
+        self.apply_motion()
 
     def change_motion(self, checked):
-        self.reduced = self.args.reduce_motion or checked
+        self.motion_choice = checked
+        self.remember("reduce_motion", checked)
+        self.apply_motion()
+
+    def apply_motion(self):
+        self.reduced = (
+            self.args.reduce_motion or self.motion_choice or self.system_reduced
+        )
         self.selector.motion(self.reduced)
         self.graph.motion(self.reduced)
-        if self.view == "Replay" and self.history:
+        self.album.motion(self.reduced)
+        if self.panel.isVisible():
+            self.panel.sync()
+        if self.view == "Replay" and self.history and self.history.total:
             self.replay_hints()
         if self.view == "Bloom" and self.history and self.history.total:
             self.describe(self.graph.hover)
             self.bloom_hints()
         if self.reduced:
+            self.month.grid.reveal.stop()
+            self.month.grid.update()
             self.finish_motion()
 
     def finish_motion(self):
@@ -444,6 +647,7 @@ class Window(QWidget):
             metric.update()
 
     def toggle_colors(self, enabled):
+        self.remember("builtin_colors", not enabled)
         self.follow_colors = enabled
         if enabled:
             self.color_timer.start()
@@ -464,6 +668,9 @@ class Window(QWidget):
         self.mark.setPixmap(symbol("logo").pixmap(32, 32))
         for b in (self.prev, self.next, self.options, *self.buttons.buttons()):
             b.setIcon(symbol(b.accessibleName()))
+        self.panel.restyle()
+        if self.album.stories:
+            self.album.present()
         self.draw(reset=False)
         self.update()
 
@@ -473,49 +680,54 @@ class Window(QWidget):
     def toggle_zen(self, enabled):
         if enabled == self.zen_sites:
             return
+        self.remember("zen_sites", enabled)
+        self.month.hide()
+        self.days.clear()
+        if enabled:
+            self.colors = AppColors()
+        else:
+            self.discard_reports()
+        self.memory_return = None
+        self.memory_position = (0, None)
+        self.source_at = None
         self.zen_sites = enabled
         self.load(keep_selection=True)
 
     def menu(self):
-        m = self.popup
-        m.clear()
-        m.addAction("Today", lambda: self.choose("Day"))
-        m.addAction("Refresh    F5", self.load)
-        sites = m.addAction("Show Zen as websites    Z")
-        sites.setCheckable(True)
-        sites.setChecked(self.zen_sites)
-        sites.triggered.connect(self.toggle_zen)
-        if self.zen_sites and self.history:
-            status = self.history.zen_sites
-            if status == "split":
-                count = sum(
-                    a.key.startswith("zen-site:") and a.key != "zen-site:"
-                    for a in self.history.apps
+        self.panel.show_panel()
+
+    def focusNextPrevChild(self, next):
+        if hasattr(self, "panel") and self.panel.isVisible():
+            start = self.focusWidget() or self
+            target = start
+            while True:
+                target = (
+                    target.nextInFocusChain() if next else target.previousInFocusChain()
                 )
-                message = (
-                    f"{count} Zen site"
-                    + ("s" if count != 1 else "")
-                    + " in this period"
-                )
-            elif status == "disabled":
-                message = "Browser domains disabled in privacy settings"
-            else:
-                message = "No Zen sites recorded for this period"
-            m.addAction(message).setEnabled(False)
-        motion = m.addAction("Reduce motion")
-        motion.setCheckable(True)
-        motion.setChecked(self.reduced)
-        motion.setEnabled(not self.args.reduce_motion)
-        motion.triggered.connect(self.change_motion)
-        palette = m.addAction("Use wallpaper colors")
-        palette.setCheckable(True)
-        palette.setChecked(self.follow_colors)
-        palette.triggered.connect(self.toggle_colors)
-        m.addAction("Palette · " + ink.source).setEnabled(False)
-        if self.history:
-            m.addSeparator()
-            m.addAction("Tracker · " + self.history.tracker).setEnabled(False)
-        self.show_menu(self.options)
+                if target == start:
+                    return True
+                if (
+                    self.panel.isAncestorOf(target)
+                    and target.isVisible()
+                    and target.isEnabled()
+                    and target.focusPolicy() & Qt.FocusPolicy.TabFocus
+                ):
+                    target.setFocus(
+                        Qt.FocusReason.TabFocusReason
+                        if next
+                        else Qt.FocusReason.BacktabFocusReason
+                    )
+                    return True
+        return super().focusNextPrevChild(next)
+
+    def visibility_changed(self):
+        self.days.clear()
+        self.month.hide()
+        self.memory_return = None
+        self.memory_position = (0, None)
+        self.source_at = None
+        self.discard_reports()
+        self.load()
 
     def period_menu(self):
         self.popup.clear()
@@ -536,11 +748,12 @@ class Window(QWidget):
             a = self.popup.addAction(
                 text, lambda checked=False, key=app.index: self.pick(key)
             )
-            a.setToolTip(open_label(app.opened))
+            a.setToolTip(app.domain or open_label(app.opened))
         self.popup.setToolTipsVisible(True)
         self.show_menu(self.scope if self.scope.isVisible() else self.selector)
 
     def resizeEvent(self, event):
+        self.panel.setGeometry(self.rect())
         self.finish_motion()
         self.adapt()
         super().resizeEvent(event)
@@ -564,9 +777,10 @@ class Window(QWidget):
         self.mark.setVisible(w >= 405)
         self.body.setContentsMargins(pad, 5 if short or w < 475 else 12, pad, 9)
         self.adapt_height()
-        for i, name in enumerate(VIEWS):
+        self.lenses.setVisible(self.view != "Memories")
+        for i, name in enumerate(TABS):
             button = self.buttons.button(i)
-            button.setText(name if w >= 675 else "")
+            button.setText(name if w >= 810 else "")
             button.setIconSize(QSize(18, 18) if w >= 375 else QSize(16, 16))
         self.selector.layout().setSpacing(2 if w >= 375 else 0)
         self.times.setFixedHeight(62 if short or w < 475 else 85)
@@ -598,12 +812,21 @@ class Window(QWidget):
     def update_date(self):
         start, end = period(self.lens, self.offset, self.anchor)
         text = date_label(start, end)
-        self.date_text.setToolTip(text)
+        self.date_text.setToolTip(
+            text + "   ·   Click for calendar or drag to travel   ·   Ctrl+G"
+        )
         if self.width() < 465:
             text = (
                 end.strftime("%b %-d")
                 if start == end
                 else f"{start:%b %-d} – {end:%b %-d}"
+            )
+        if self.view == "Memories":
+            text = "Through " + text
+            self.date_text.setToolTip(
+                "Memories from the year ending "
+                + date_label(end, end)
+                + "   ·   Click to change"
             )
         self.date_text.setText(
             self.date_text.fontMetrics().elidedText(
@@ -613,29 +836,64 @@ class Window(QWidget):
         self.next.setEnabled(self.offset < 0)
         self.prev.setEnabled((start - date.min).days >= PERIODS[self.lens])
 
-    def choose(self, name):
+    def browse_dates(self):
+        self.days.cancel()
+        self.month.open_at(period(self.lens, self.offset, self.anchor)[1])
+
+    def reload(self):
+        if self.view == "Memories" and self.album.stories:
+            self.memory_position = self.album.position()
+        self.days.clear()
+        self.load()
+
+    def back(self):
+        if self.memory_return:
+            self.choose_view("Memories")
+        elif self.return_range and self.view != "Memories":
+            self.lens, self.offset, self.anchor = self.return_range
+            self.return_range = None
+            self.load(travel=-1)
+
+    def go_day(self, day):
+        if self.view == "Memories":
+            self.before_album = None
+            self.memory_position = (0, None)
+        if self.lens != "Day":
+            self.return_range = (self.lens, self.offset, self.anchor)
+        previous = period(self.lens, self.offset, self.anchor)[1]
+        self.lens = "Day"
         self.anchor = date.today()
+        self.offset = (day - self.anchor).days
+        self.load(travel=1 if day > previous else -1)
+
+    def choose(self, name):
+        self.before_album = None
+        self.memory_return = None
+        self.memory_position = (0, None)
+        self.source_at = None
+        self.anchor = date.today()
+        self.return_range = None
         self.lens, self.offset = name, 0
         self.load()
 
     def move_period(self, delta):
-        if delta < 0 and not self.prev.isEnabled():
-            return
-        if self.offset + delta <= 0:
-            self.offset += delta
-            if self.offset == 0:
+        limit = (self.anchor.toordinal() // PERIODS[self.lens]) - 1
+        dest = max(-limit, min(0, self.offset + delta))
+        if dest != self.offset:
+            self.before_album = None
+            self.memory_position = (0, None)
+            self.source_at = None
+            direction = 1 if dest > self.offset else -1
+            self.offset = dest
+            if not self.offset:
                 self.anchor = date.today()
-            self.load(travel=delta)
+            self.load(travel=direction)
 
     def open_day(self, index):
         if self.history and self.lens != "Day":
-            self.anchor = date.today()
-            self.offset = (
+            self.go_day(
                 datetime.fromtimestamp(self.history.bins[index]["start"]).date()
-                - self.anchor
-            ).days
-            self.lens = "Day"
-            self.load()
+            )
 
     def flow_args(self, first, last):
         return [
@@ -667,25 +925,39 @@ class Window(QWidget):
         if (
             self.offset == 0
             and self.isVisible()
-            and self.history
+            and (self.history or self.view == "Memories")
             and not self.reader
+            and not self.panel.isVisible()
             and not self.popup.isVisible()
-            and getattr(self.graph, "drag", None) is None
-            and (self.graph.hover is None or self.anchor != date.today())
+            and not self.month.isVisible()
+            and (
+                self.view == "Memories"
+                or (getattr(self.graph, "drag", None) is None
+                    and (self.graph.hover is None or self.anchor != date.today()))
+            )
         ):
             self.load(quiet=True)
 
     def load(self, quiet=False, *, keep_selection=False, travel=0):
         self.travel = travel
+        self.days.cancel()
         self.waiting_for_database = False
         self.refresh.stop()
         self.cancel()
         if self.offset == 0 and self.anchor != date.today():
+            if self.view == "Memories" and self.album.stories:
+                self.memory_position = self.album.position()
+            self.days.clear()
             self.anchor = date.today()
             quiet = False
         if not quiet:
-            if not self.reduced and self.content.isVisible():
+            self.moment = None
+            if not self.reduced and (
+                self.content.isVisible() or self.album.isVisible()
+            ):
                 self.period_change.hold()
+            self.album.hide()
+            self.album.clear()
             self.transition.finish()
             self.history = None
             if not keep_selection or (
@@ -693,12 +965,20 @@ class Window(QWidget):
             ):
                 self.picked = None
             self.content.hide()
-            self.notice.setText("Reading activity…")
+            self.notice.setText(
+                "Finding memories…" if self.view == "Memories" else "Reading activity…"
+            )
             self.notice.show()
             self.scroll.verticalScrollBar().setValue(0)
         self.lenses.setText(self.lens + "  ⌄")
         self.adapt()
         first, last = period(self.lens, self.offset, self.anchor)
+        if travel and self.lens == "Day" and self.view != "Memories":
+            raw = self.days.get(first)
+            if raw:
+                self.present(raw, False)
+                return
+        self.read_key = self.days.key(first) if self.lens == "Day" else None
         self.reader = QProcess(self)
         self.reader.finished.connect(lambda code, status: self.receive(code, quiet))
         self.reader.errorOccurred.connect(
@@ -710,10 +990,20 @@ class Window(QWidget):
             lambda: self.fail("Reading activity timed out. Press F5 to retry.")
         )
         timeout.start(30000)
-        self.reader.start(
-            str(self.args.backend),
-            self.flow_args(first, last),
-        )
+        arguments = self.flow_args(first, last)
+        if self.view == "Memories":
+            arguments = [
+                "--config",
+                str(self.args.config),
+                "--database",
+                str(self.args.database),
+                "memories",
+                "--through",
+                last.isoformat(),
+            ]
+            if self.zen_sites:
+                arguments.append("--zen-sites")
+        self.reader.start(str(self.args.backend), arguments)
 
     def fail(self, message):
         self.cancel()
@@ -742,23 +1032,66 @@ class Window(QWidget):
                     "Couldn’t read activity. Check the configuration and database, then press F5."
                 )
             return
+        self.present(bytes(self.reader.readAllStandardOutput()), quiet)
+
+    def present(self, raw, quiet):
         try:
-            data = History(
-                json.loads(bytes(self.reader.readAllStandardOutput())), self.lens
+            report = json.loads(raw)
+            filtered = isinstance(report, dict) and report.get("filtered", False)
+            self.options.setToolTip(
+                "Settings    Ctrl+,   ·   Some apps are hidden"
+                if filtered
+                else "Settings    Ctrl+,"
             )
+            if self.view == "Memories":
+                self.cancel()
+                stories = report["stories"]
+                if not isinstance(stories, list):
+                    raise ValueError("Invalid stories")
+                if self.offset == 0:
+                    self.refresh.start(60000 if stories else 10000)
+                if stories:
+                    position = self.album.position() if quiet and self.album.stories else self.memory_position
+                    self.album.display(stories, position, self.reduced)
+                    self.notice.hide()
+                    self.album.show()
+                else:
+                    self.album.hide()
+                    self.album.clear()
+                    self.notice.setText(
+                        "No visible visits this year. Check App visibility in Settings."
+                        if filtered
+                        else "No recorded visits in this year. Choose another date to explore."
+                    )
+                    self.notice.show()
+                self.period_change.fade(320, self.travel)
+                return
+            data = History(report, self.lens)
         except (ValueError, KeyError, TypeError, IndexError):
             self.fail(
                 "The report format is incompatible. Rebuild Nagori and try again."
             )
             return
+        fetched = self.reader is not None
         self.cancel()
         self.history = data
-        self.period_change.fade(300, self.travel)
+        if self.panel.isVisible():
+            self.panel.sync()
+        if self.lens == "Day":
+            day = self.anchor + timedelta(days=self.offset)
+            if fetched and self.days.key(day) == self.read_key:
+                self.days.put(day, raw)
+            self.days.schedule(day, self.travel)
+        self.period_change.fade(225 if self.travel else 300, self.travel)
         self.notice.setVisible(not data.total)
         self.content.setVisible(bool(data.total))
         if not data.total:
             self.picked = None
-            if self.offset == 0 and data.tracker == "reporting":
+            if filtered and data.observed:
+                self.notice.setText(
+                    "No visible focus in this period. Check App visibility in Settings."
+                )
+            elif self.offset == 0 and data.tracker == "reporting":
                 self.notice.setText(
                     "Recording has started. Your first visit will appear here shortly."
                 )
@@ -780,6 +1113,12 @@ class Window(QWidget):
         if self.picked:
             self.picked = next((a for a in data.apps if a.key == self.picked.key), None)
         self.draw(reset=not quiet)
+        if self.source_at is not None and self.view == "Replay":
+            for i, visit in enumerate(self.player.queue):
+                if visit.start <= self.source_at < visit.end:
+                    self.player.jump(i)
+                    break
+        self.source_at = None
         self.refresh.start(60000)
 
     def pick(self, key):
@@ -794,6 +1133,7 @@ class Window(QWidget):
         if not self.reduced:
             self.period_change.finish()
             self.transition.capture()
+        self.moment = None
         self.picked = app if app != self.picked else None
         self.draw(reset=False, animate=not self.reduced)
         if not self.reduced:
@@ -803,12 +1143,14 @@ class Window(QWidget):
         h = self.history
         if not h or not h.total:
             return
-        h.recolor(self.picked)
+        self.colors.apply(h, self.picked)
         self.graph.display(h, self.picked, reset)
         self.scope.setAccessibleName("Choose application")
         self.times.replay = self.view == "Replay"
         self.times.bloom = self.view == "Bloom"
         self.times.display(h, self.picked, animate or (reset and not self.reduced))
+        if self.moment and not (self.times.replay or self.times.bloom):
+            self.times.head = self.moment[0]
         if self.times.replay:
             self.replay_hints()
             self.player.tell_time()
@@ -857,6 +1199,13 @@ class Window(QWidget):
         )
 
     def replay_hints(self):
+        if self.memory_return:
+            self.coverage.setText(
+                "Alt+↑   Back to Memories     ·     ←  →   Skip     ·     P   Play / pause"
+                if not self.reduced
+                else "Alt+↑   Back to Memories     ·     ←  →   Skip"
+            )
+            return
         self.coverage.setText(
             "←  →   Skip     ·     P   Step     ·     R   Random"
             if self.reduced
@@ -893,7 +1242,10 @@ class Window(QWidget):
         self.scope.setText(title.replace("&", "&&") + "  ⌄")
         self.scope.setToolTip(
             (
-                self.picked.name + " · " + open_label(self.picked.opened) + " · "
+                (self.picked.domain or self.picked.name)
+                + " · "
+                + open_label(self.picked.opened)
+                + " · "
                 if self.picked
                 else ""
             )
@@ -955,6 +1307,12 @@ class Window(QWidget):
         self.caption_text(self.history.tick(index, True) + "   ·   " + message)
 
     def closeEvent(self, event):
+        if self.panel.saving:
+            event.ignore()
+            return
+        self.panel.cancel_read()
+        self.days.clear()
+        self.month.hide()
         self.cancel()
         self.finish_motion()
         self.refresh.stop()
@@ -993,8 +1351,8 @@ def arguments():
             "balance": "Bloom",
             "filmstrip": "Bloom",
         }.get(name.lower(), name.title()),
-        choices=VIEWS,
-        default="Replay",
+        choices=TABS,
+        default=None,
     )
     parser.add_argument(
         "--date", type=date.fromisoformat, help="Open a particular local day"
@@ -1010,7 +1368,16 @@ def arguments():
         help="Show confirmed Zen website domains separately",
     )
     parser.add_argument("--reduce-motion", action="store_true")
+    parser.add_argument(
+        "--settings", action="store_true", help="Open the settings panel on launch"
+    )
     args = parser.parse_args()
+    args.preferences = (
+        Preferences(args.config.with_name("viewer.json"), TABS)
+        if args.config == parser.get_default("config")
+        and args.database == parser.get_default("database")
+        else None
+    )
     if args.date and (args.date > date.today() or args.period != "Day"):
         parser.error("--date requires a day on or before today in the Day view")
     return args
@@ -1025,4 +1392,6 @@ if __name__ == "__main__":
     app.setFont(font(14))
     window = Window(args)
     window.show()
+    if args.settings:
+        QTimer.singleShot(0, window.menu)
     sys.exit(app.exec())

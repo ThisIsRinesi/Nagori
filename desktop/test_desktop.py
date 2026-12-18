@@ -1,7 +1,7 @@
 """Offscreen tests. Never open the user's files."""
 
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -12,10 +12,11 @@ from PySide6.QtWidgets import QApplication, QWidget
 from PySide6.QtTest import QTest
 from PySide6.QtCore import Qt, QElapsedTimer, QPointF, QRectF, QVariantAnimation
 
-from history import period, History
+from preferences import Preferences
+from history import period, History, AppColors
 from replay import Replay, tracks
 from timeline import Times
-from main import Window, VIEWS
+from main import Window, TABS, VIEWS
 from connections import ports, layout
 from bloom import Bloom
 from sky import NightSky
@@ -252,13 +253,13 @@ class DesktopTests(TestCase):
                 apps=[
                     dict(
                         key="zen-site:one.example",
-                        label="one.example",
+                        label="One",
                         open=None,
                         focus=[90],
                     ),
                     dict(
                         key="zen-site:two.example",
-                        label="two.example",
+                        label="Two",
                         open=None,
                         focus=[210],
                     ),
@@ -280,18 +281,32 @@ class DesktopTests(TestCase):
             w.player.jump(0, 0.5)
             QTest.keyClick(w, Qt.Key.Key_Z)
             self.wait_for_report(w)
-            self.assertEqual(w.player.track.app.name, "two.example")
+            self.assertEqual(w.player.track.app.name, "Two")
+            self.assertTrue(w.player.track.app.matches("two.example"))
+            self.assertTrue(w.player.track.app.matches("two"))
+            self.assertFalse(w.player.track.app.matches("one.example"))
             self.assertEqual(w.history.total, 300)
             w.pick(1)
             w.choose_view("Night Sky")
             self.assertIn("Open time unavailable", w.scope.toolTip())
+            self.assertIn("two.example", w.scope.toolTip())
             self.assertEqual(len(w.graph.events), 1)
             w.choose_view("Bloom")
-            self.assertEqual(w.graph.events[0].app.name, "two.example")
+            self.assertEqual(w.graph.events[0].app.name, "Two")
+            self.assertEqual(w.graph.events[0].app.key, "zen-site:two.example")
             self.assertIsNone(w.picked.opened)
             self.assertFalse(w.grab().isNull())
+            inactive_player = w.player
+            timeline = w.times
             w.toggle_zen(False)
+            self.assertIsNot(w.player, inactive_player)
+            self.assertIsNot(w.times, timeline)
+            self.assertEqual(w.scope.toolTip(), "")
+            self.assertFalse(w.days.cache)
+            self.assertIsNone(w.transition.before)
+            self.assertIsNone(w.period_change.before)
             self.wait_for_report(w)
+            self.assertIsNone(w.player.history)
             self.assertIsNone(w.picked)
             self.assertEqual(w.history.apps[0].opened, 500)
 
@@ -606,6 +621,467 @@ class DesktopTests(TestCase):
                     window.next.geometry().right(), window.lenses.geometry().left()
                 )
                 self.assertFalse(window.grab().isNull())
+
+    def test_preferences_merge_and_recover(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "viewer.json"
+            prefs = Preferences(path, VIEWS)
+            self.assertEqual(prefs.read(), {})
+            self.assertFalse(path.exists())
+            self.assertTrue(prefs.save("view", "Bloom"))
+            self.assertTrue(Preferences(path, VIEWS).save("zen_sites", True))
+            self.assertEqual(prefs.read(), {"view": "Bloom", "zen_sites": True})
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(prefs.save("database", "example"))
+            self.assertFalse(prefs.save("view", "unknown"))
+            path.write_text("{")
+            self.assertEqual(prefs.read(), {})
+            self.assertTrue(prefs.save("reduce_motion", True))
+            self.assertEqual(prefs.read(), {"reduce_motion": True})
+
+    def test_app_colors_follow_identity(self):
+        colors = AppColors()
+        first = self.focus_report(100, [300], [10], [600])
+        second = self.focus_report(100, [10], [300], [600])
+        colors.apply(first)
+        colors.apply(second)
+        self.assertNotEqual(first.apps[0].key, second.apps[0].key)
+        self.assertEqual(first.apps[0].tint, second.apps[1].tint)
+        self.assertNotEqual(second.apps[0].tint, second.apps[1].tint)
+
+    def viewer(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        args = SimpleNamespace(
+            period="Day",
+            view=None,
+            date=date(2024, 2, 29),
+            builtin_colors=True,
+            zen_sites=False,
+            reduce_motion=False,
+            backend=root / "reader",
+            database=root / "history.db",
+            config=root / "config.toml",
+            preferences=Preferences(root / "viewer.json", TABS),
+        )
+        args.database.touch()
+        start = int(datetime(2024, 2, 29, 0, 0).timestamp())
+        report = dict(
+            tracker="reporting",
+            background_audio=0,
+            switches=[[0, 1, 1]],
+            bins=[dict(start=start, end=start + 600, observed=600)],
+            apps=[
+                dict(key=str(i), label=f"App {i}", open=300, focus=[300])
+                for i in range(2)
+            ],
+            visits=[[0, start, start + 300], [1, start + 300, start + 600]],
+        )
+        args.backend.write_text("#!/bin/sh\necho '" + json.dumps(report) + "'\n")
+        args.backend.chmod(0o700)
+        w = Window(args)
+        self.addCleanup(w.close)
+        w.show()
+        self.wait_for_report(w)
+        return w
+
+    def album_viewer(self, kinds):
+        w = self.viewer()
+        start = int(datetime(2024, 2, 29).timestamp())
+        source = w.args.backend.read_text()
+        stories = [
+            dict(
+                kind=kind,
+                day="2024-02-29",
+                at=start + 300,
+                names=["Application one", "Application two"],
+                trace=[None, 0, 300],
+                trace_from="2024-02-27",
+                marker=2,
+                seconds=300,
+                days=4,
+                apps=3,
+                previous="2023-12-01",
+                first="2024-02-23",
+                last="2024-02-29",
+                switches=9,
+                visits=7,
+            )
+            for kind in kinds
+        ]
+        w.args.backend.write_text(
+            '#!/bin/sh\nif [ "$5" = memories ] && [ "$7" = 2024-02-29 ]; then\necho \''
+            + json.dumps(dict(stories=stories))
+            + "'\nelse\n"
+            + source
+            + "fi\n"
+        )
+        QTest.keyClick(w, Qt.Key.Key_7)
+        self.wait_for_report(w)
+        self.assertEqual(w.view, "Memories")
+        return w
+
+    def test_memories_replay_and_return(self):
+        w = self.album_viewer(["moment", "duet"])
+        self.assertTrue(w.album.isVisible())
+        self.assertIsNone(w.history)
+        self.assertEqual(w.preferences.read()["view"], "Memories")
+        self.assertTrue(w.album.art.clock.isActive())
+        QTest.keyClick(w, Qt.Key.Key_Left)
+        self.assertEqual(w.album.index, 1)
+        QTest.keyClick(w, Qt.Key.Key_R)
+        self.assertEqual(w.album.index, 0)
+        QTest.keyClick(w, Qt.Key.Key_Right)
+        stamp = w.album.stories[1]["at"]
+        QTest.keyClick(w, Qt.Key.Key_Return)
+        self.wait_for_report(w)
+        self.assertEqual(w.view, "Replay")
+        self.assertEqual(w.player.track.start, stamp)
+        self.assertFalse(w.album.art.clock.isActive())
+        self.assertFalse(w.album.stories)
+        self.assertFalse(w.album.name)
+        QTest.keyClick(w, Qt.Key.Key_Up, Qt.KeyboardModifier.AltModifier)
+        self.wait_for_report(w)
+        self.assertEqual(w.album.index, 1)
+        w.toggle_zen(True)
+        self.wait_for_report(w)
+        self.assertEqual(w.album.index, 0)
+        self.assertFalse(w.memory_return)
+
+    def test_memory_return_survives_reordering_and_removal(self):
+        w = self.album_viewer(["moment", "duet"])
+        w.album.step(1)
+        stories = w.album.stories
+        w.album.play_current()
+        self.wait_for_report(w)
+        w.args.backend.write_text(
+            "#!/bin/sh\necho '" + json.dumps({"stories": stories[::-1]}) + "'\n"
+        )
+        w.back()
+        self.wait_for_report(w)
+        self.assertEqual(w.album.index, 0)
+        self.assertEqual(w.album.stories[0]["kind"], "duet")
+        w.args.backend.write_text(
+            "#!/bin/sh\necho '" + json.dumps({"stories": stories[:1]}) + "'\n"
+        )
+        w.reload()
+        self.wait_for_report(w)
+        self.assertEqual(w.album.stories[w.album.index]["kind"], "moment")
+
+    def test_current_album_refresh_and_rollover(self):
+        w = self.album_viewer(["moment", "duet"])
+        self.assertFalse(w.refresh.isActive())
+        stories = w.album.stories
+
+        def publish(rows):
+            w.args.backend.write_text(
+                "#!/bin/sh\necho '" + json.dumps({"stories": rows}) + "'\n"
+            )
+
+        publish([])
+        w.go_day(date.today())
+        self.wait_for_report(w)
+        self.assertTrue(w.refresh.isActive())
+        self.assertFalse(w.album.isVisible())
+        publish(stories)
+        w.refresh.timeout.emit()
+        self.wait_for_report(w)
+        self.assertTrue(w.album.isVisible())
+        self.assertTrue(w.refresh.isActive())
+        w.album.step(1)
+        publish(stories[::-1])
+        w.refresh.timeout.emit()
+        self.wait_for_report(w)
+        self.assertEqual(w.album.index, 0)
+        w.anchor -= timedelta(days=1)
+        w.refresh.timeout.emit()
+        self.wait_for_report(w)
+        self.assertEqual(w.anchor, date.today())
+        self.assertEqual(w.album.index, 0)
+        publish([])
+        w.refresh.timeout.emit()
+        self.wait_for_report(w)
+        self.assertFalse(w.album.stories)
+        self.assertFalse(w.album.isVisible())
+        self.assertTrue(w.refresh.isActive())
+
+    def test_memory_shapes_controls_and_reduced_motion(self):
+        kinds = ["duet", "first", "reunion", "anniversary", "trail", "spell", "moment"]
+        w = self.album_viewer(kinds)
+        w.change_motion(True)
+        panel = w.album
+        for width, height in [(320, 460), (360, 600), (1100, 590)]:
+            w.resize(width, height)
+            QTest.qWait(20)
+            for _ in kinds:
+                panel.step(1)
+                self.app.processEvents()
+                self.assertFalse(panel.grab().isNull())
+                self.assertFalse(panel.art.clock.isActive())
+                self.assertFalse(panel.transition.isVisible())
+                self.assertGreaterEqual(
+                    panel.detail.height(),
+                    panel.detail.heightForWidth(panel.detail.width()),
+                )
+                buttons = [
+                    panel.previous,
+                    panel.number,
+                    panel.next,
+                    panel.shuffle,
+                    panel.play,
+                ]
+                for a, b in zip(buttons, buttons[1:]):
+                    self.assertLess(a.geometry().right(), b.x())
+                self.assertLess(panel.play.geometry().right(), panel.width())
+                if panel.index == 0:
+                    self.assertIn("one", panel.heading.text())
+                    self.assertIn("two", panel.heading.text())
+        trace = panel.trace
+        QTest.mouseClick(trace, Qt.MouseButton.LeftButton, pos=trace.rect().center())
+        self.assertEqual(w.view, "Memories")
+        QTest.mouseClick(trace, Qt.MouseButton.LeftButton, pos=trace.rect().topRight())
+        self.wait_for_report(w)
+        self.assertEqual(w.view, "Replay")
+        self.assertFalse(w.player.playing)
+
+    def test_empty_memories(self):
+        w = self.album_viewer([])
+        self.assertTrue(w.notice.isVisible())
+        self.assertIn("No recorded visits", w.notice.text())
+        self.assertFalse(w.album.isVisible())
+        self.assertFalse(w.album.art.clock.isActive())
+        w.choose_view("Bloom")
+        self.wait_for_report(w)
+        self.assertTrue(w.history.total)
+
+    def settings_viewer(self):
+        w = self.viewer()
+        original = w.args.backend.read_text()
+        info = dict(
+            ok=True,
+            revision="a",
+            hidden_apps=[],
+            apps={"editor": "Editor", "zen": "Zen Browser"},
+            status=dict(tracker="reporting", browser="reporting"),
+        )
+        w.args.backend.write_text(
+            '#!/bin/sh\nif [ "$5" = settings ]; then\n'
+            'if [ "$6" = update ]; then\ncat > "$2.patch"\n'
+            'echo \'{"ok":true,"revision":"b"}\'\nelse\necho \''
+            + json.dumps(info)
+            + "'\nfi\nelse\n"
+            + original
+            + "fi\n"
+        )
+        QTest.keyClick(w, Qt.Key.Key_Comma, Qt.KeyboardModifier.ControlModifier)
+        self.wait_panel(w)
+        return w
+
+    def wait_panel(self, w):
+        clock = QElapsedTimer()
+        clock.start()
+        while w.panel.process and clock.elapsed() < 5000:
+            QTest.qWait(10)
+        self.assertIsNone(w.panel.process)
+        self.wait_for_report(w)
+        self.assertTrue(w.panel.isVisible())
+        self.assertTrue(w.panel.retry.isHidden())
+
+    def test_settings_tabs_keyboard_and_drafts(self):
+        w = self.settings_viewer()
+        p = w.panel
+        self.assertTrue(p.slide.state() == p.slide.State.Running or p.progress == 1)
+        p.group.button(1).click()
+        QTest.keyClicks(p.search, "zen")
+        self.assertEqual(w.view, "Replay")
+        self.assertEqual(p.search.text(), "zen")
+        self.assertTrue(p.apps.item(0).isHidden())
+        p.apps.setFocus()
+        QTest.keyClick(p.apps, Qt.Key.Key_Space)
+        self.assertEqual(p.pending, {"zen"})
+        self.assertTrue(p.apply.isEnabled())
+        p.dismiss_panel()
+        self.assertTrue(p.opened)
+        p.undo.click()
+        self.assertFalse(p.pending)
+        self.assertFalse(w.args.config.exists())
+        p.toggle(p.apps.item(1))
+        p.apply.click()
+        self.wait_panel(w)
+        self.assertEqual(p.saved, {"zen"})
+        patch = json.loads(Path(str(w.args.config) + ".patch").read_text())
+        self.assertEqual(patch, {"revision": "a", "hidden_apps": ["zen"]})
+        p.search.clear()
+        p.only.click()
+        self.assertTrue(p.apps.item(0).isHidden())
+        self.assertFalse(p.apps.item(1).isHidden())
+        p.restore.click()
+        p.apply.click()
+        self.wait_panel(w)
+        self.assertEqual(p.saved, set())
+        self.assertFalse(p.apply.isEnabled())
+
+    def test_settings_resize_interrupt_and_preferences(self):
+        w = self.settings_viewer()
+        p = w.panel
+        p.dismiss_panel()
+        QTest.qWait(25)
+        w.menu()
+        self.wait_panel(w)
+        p.motion.click()
+        self.assertTrue(w.reduced)
+        p.start.click()
+        p.start_menu_popup.actions()[2].trigger()
+        p.start_menu_popup.close()
+        self.assertEqual(w.preferences.read()["start_view"], "Mosaic")
+        for width, height in [(320, 345), (360, 635), (890, 660), (1600, 1200)]:
+            w.resize(width, height)
+            p.select(1)
+            QTest.qWait(15)
+            self.assertEqual(p.sheet.geometry().right(), w.rect().right())
+            self.assertGreater(p.apps.height(), 50)
+            self.assertTrue(
+                p.rect().contains(p.apply.mapTo(p, p.apply.rect().bottomRight()))
+            )
+            self.assertFalse(p.cross.isVisible())
+            self.assertFalse(p.grab().isNull())
+        QTest.keyClick(p.search, Qt.Key.Key_Escape)
+        self.assertFalse(p.isVisible())
+        self.assertTrue(all(s.isEnabled() for s in w.shortcuts))
+        w.close()
+        again = Window(w.args)
+        self.addCleanup(again.close)
+        self.assertEqual(again.view, "Mosaic")
+
+    def test_settings_invalid_backend_never_saves(self):
+        w = self.viewer()
+        w.menu()
+        w.panel.select(1)
+        QTest.qWait(180)
+        self.assertTrue(w.panel.retry.isVisible())
+        self.assertFalse(w.panel.apply.isEnabled())
+        self.assertFalse(w.args.config.exists())
+
+    def test_saved_choices_and_launch_overrides(self):
+        w = self.viewer()
+        w.choose_view("Mosaic")
+        w.change_motion(True)
+        w.toggle_zen(True)
+        self.wait_for_report(w)
+        w.close()
+        args = w.args
+        next_window = Window(args)
+        self.addCleanup(next_window.close)
+        self.assertEqual(next_window.view, "Mosaic")
+        self.assertTrue(next_window.reduced)
+        self.assertTrue(next_window.zen_sites)
+        next_window.close()
+        args.view = "Connections"
+        override = Window(args)
+        self.addCleanup(override.close)
+        self.assertEqual(override.view, "Connections")
+        self.assertEqual(args.preferences.read()["view"], "Mosaic")
+
+    def test_calendar_keyboard_search_and_back(self):
+        w = self.viewer()
+        w.change_motion(True)
+        QTest.mouseClick(w.date_text, Qt.MouseButton.LeftButton)
+        m = w.month
+        self.assertTrue(m.isVisible())
+        for _ in range(100):
+            if not m.loading:
+                break
+            QTest.qWait(10)
+        self.assertEqual(m.last, date(2024, 2, 29))
+        self.assertTrue(m.random.isEnabled())
+        m.search.setText("never")
+        self.assertFalse(m.random.isEnabled())
+        m.search.setText("App 1")
+        self.assertEqual(m.days[m.last][0], 300)
+        QTest.keyClick(m.grid, Qt.Key.Key_Right)
+        self.assertEqual(m.selected, date(2024, 3, 1))
+        QTest.keyClick(m.grid, Qt.Key.Key_Return)
+        self.wait_for_report(w)
+        self.assertFalse(m.isVisible())
+        self.assertEqual(w.anchor + timedelta(days=w.offset), date(2024, 3, 1))
+        w.choose("Week")
+        self.wait_for_report(w)
+        w.open_day(0)
+        self.wait_for_report(w)
+        self.assertEqual(w.lens, "Day")
+        w.back()
+        self.wait_for_report(w)
+        self.assertEqual(w.lens, "Week")
+
+    def test_cache_prefetch_invalidation_and_limits(self):
+        w = self.viewer()
+        day = w.args.date
+        cached = w.days.get(day)
+        self.assertIsNotNone(cached)
+        w.days.prefetch()
+        for _ in range(100):
+            if not w.days.request.running:
+                break
+            QTest.qWait(10)
+        w.move_period(-1)
+        self.assertIsNone(w.reader)
+        self.assertEqual(w.history.total, 600)
+        w.move_period(1)
+        self.assertIsNone(w.reader)
+        w.args.config.write_text("# changed")
+        self.assertIsNone(w.days.get(day))
+        for i in range(16):
+            w.days.put(day - timedelta(days=i), cached)
+        self.assertLessEqual(len(w.days.cache), 9)
+        w.days.clear()
+        w.days.LIMIT = len(cached)
+        w.days.put(day, cached)
+        w.days.put(day - timedelta(days=1), cached)
+        self.assertIsNone(w.days.get(day))
+        w.toggle_zen(True)
+        self.assertFalse(w.days.cache)
+        self.wait_for_report(w)
+        w.reload()
+        self.assertIsNotNone(w.reader)
+        w.close()
+        self.assertFalse(w.days.cache)
+        self.assertIsNone(w.days.request.running)
+
+    def test_carry_paused_time_across_graphs(self):
+        w = self.viewer()
+        w.change_motion(False)
+        w.player.playing = False
+        w.player.seek(0.65)
+        w.choose_view("Rhythm")
+        self.assertAlmostEqual(w.times.head, 0.65)
+        w.choose_view("Bloom")
+        self.assertFalse(w.graph.playing)
+        self.assertEqual(w.graph.shown, 2)
+        self.assertAlmostEqual(w.times.head, 0.65)
+        w.graph.seek(0.27)
+        w.choose_view("Night Sky")
+        w.choose_view("Replay")
+        self.assertFalse(w.player.playing)
+        self.assertAlmostEqual(w.times.head, 0.27)
+        w.move_period(-1)
+        self.assertIsNone(w.moment)
+
+    def test_frame_pacing_suspends_and_resumes(self):
+        w = self.viewer()
+        w.change_motion(False)
+        clock = w.player.clock
+        for rate in (60, 120, 144):
+            clock.set_rate(rate)
+            self.assertAlmostEqual(clock.period, 1000 / rate)
+        clock.obscured = True
+        clock.sync()
+        self.assertFalse(clock.isActive())
+        clock.obscured = False
+        clock.sync()
+        self.assertTrue(clock.isActive())
+        w.hide()
+        self.assertFalse(clock.isActive())
 
 
 if __name__ == "__main__":

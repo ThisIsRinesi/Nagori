@@ -15,6 +15,15 @@ pub fn canonical_app_class(app_class: &str) -> String {
     value
 }
 
+/// Group all Zen window identities with their browser feed for display filtering.
+pub fn visibility_key(app_class: &str) -> String {
+    let key = canonical_app_class(app_class).to_ascii_lowercase();
+    match key.as_str() {
+        "zen-browser" | "app.zen_browser.zen" => "zen".into(),
+        _ => key,
+    }
+}
+
 pub fn display_name(app_class: &str) -> String {
     let canonical = canonical_app_class(app_class);
     let lower = canonical.to_ascii_lowercase();

@@ -149,6 +149,16 @@ window.close()
         timeout=15,
     )
 
+    check(
+        sys.executable,
+        "-B",
+        ROOT / "packaging/check_viewer.py",
+        root,
+        cwd=home,
+        env=env,
+        timeout=30,
+    )
+
 
 def check_archive(tar, name):
     expected = {f"{name}/{path}" for path in PAYLOAD}

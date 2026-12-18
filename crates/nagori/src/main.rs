@@ -51,6 +51,9 @@ async fn main() -> Result<()> {
             .unwrap_or_else(nagori::config::existing_config_path);
         let result = match action {
             cli::SettingsAction::Read => nagori::settings::read(&path),
+            cli::SettingsAction::Visibility => {
+                nagori::settings::visibility(&path, cli.database.as_deref())
+            }
             cli::SettingsAction::Update => nagori::settings::update_stdin(&path),
         };
         match result {
@@ -71,6 +74,16 @@ async fn main() -> Result<()> {
             std::process::exit(1);
         }
         return Ok(());
+    }
+    if let Commands::Memories { through, zen_sites } = &cli.command {
+        let path = cli
+            .config
+            .unwrap_or_else(nagori::config::existing_config_path);
+        let config = Config::load(Some(&path))?;
+        let storage = Storage::open_read_only(cli.database.as_deref(), &config)?;
+        return cli::print_json(&nagori::flow::memories::report(
+            &storage, &config, *through, *zen_sites,
+        )?);
     }
     if let Commands::Flow {
         from,
@@ -123,7 +136,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Narration { .. } => unreachable!("narration dispatched before storage"),
         Commands::Discovery(_) => unreachable!("discovery dispatched before activity storage"),
-        Commands::Flow { .. } | Commands::Explore { .. } => {
+        Commands::Flow { .. } | Commands::Memories { .. } | Commands::Explore { .. } => {
             unreachable!("exploration dispatched before ordinary reports")
         }
         Commands::TrackingStatus => {

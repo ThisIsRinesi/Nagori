@@ -3,7 +3,7 @@
 from math import cos, sin, tau, atan2, hypot
 from time import monotonic
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal, QTimer
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QPainter,
@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QWidget
 from history import duration
 
 from theme import ink, MONO, font
-from motion import tween
+from motion import tween, FrameClock
 
 
 def polar(radius, angle):
@@ -101,9 +101,7 @@ class Connections(QWidget):
         self.intro = tween(self, 610, lambda _: self.update())
         self.blend.finished.connect(self.clear_blend)
         self.reduced = False
-        self.clock = QTimer(self)
-        self.clock.setTimerType(Qt.TimerType.PreciseTimer)
-        self.clock.setInterval(16)
+        self.clock = FrameClock(self)
         self.clock.timeout.connect(self.update)
         self.hits = {}
         self.paths = []

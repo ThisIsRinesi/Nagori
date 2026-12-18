@@ -1,4 +1,6 @@
 //! A bounded graph snapshot for the standalone viewer. No titles or URLs.
+pub mod memories;
+
 use crate::{
     activity::{self, Coverage},
     browser, clock,
@@ -14,6 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 
 #[derive(Serialize)]
 pub struct Flow {
+    filtered: bool,
     tracker: &'static str,
     bins: Vec<Bin>,
     apps: Vec<App>,
@@ -97,23 +100,44 @@ pub fn report_with_sites(
     through: NaiveDate,
     zen_sites: bool,
 ) -> Result<Flow> {
+    collect(storage, config, from, through, zen_sites, false)
+}
+
+fn collect(
+    storage: &Storage,
+    config: &Config,
+    from: NaiveDate,
+    through: NaiveDate,
+    zen_sites: bool,
+    for_memories: bool,
+) -> Result<Flow> {
     storage.read_snapshot(|| {
         let days = (through - from).num_days() + 1;
         ensure!(
-            (1..=366).contains(&days) && through <= clock::local_now().date_naive(),
+            (1..=if for_memories { 367 } else { 366 }).contains(&days)
+                && through <= clock::local_now().date_naive(),
             "Choose up to 366 dates ending today or earlier"
         );
         let start = activity::midnight(from)?;
         let now = clock::unix_now();
         let end = activity::midnight(through.succ_opt().context("invalid date")?)?.min(now);
         let timeline = storage.timeline_between(start, end)?;
-        let coverage = Coverage::new(storage.observation_windows_with_timeline(
-            start,
-            end,
-            Some(&timeline),
-        )?);
-        let background_audio =
-            storage.multitasked_seconds_with_timeline(start, end, Some(&timeline))?;
+        let coverage = Coverage::new(
+            storage.observation_windows_with_timeline(
+                start,
+                end,
+                config
+                    .display
+                    .hidden_apps
+                    .is_empty()
+                    .then_some(timeline.as_slice()),
+            )?,
+        );
+        let background_audio = if for_memories {
+            0
+        } else {
+            storage.multitasked_seconds_with_timeline(start, end, Some(&timeline))?
+        };
         let support =
             activity::subtract_windows(&coverage.windows, &storage.pause_windows(start, end)?);
         let domains = if zen_sites && config.privacy.browser_domains {
@@ -151,6 +175,9 @@ pub fn report_with_sites(
         let mut last_end = start;
         for span in timeline {
             if span.ended_at <= span.started_at {
+                continue;
+            }
+            if for_memories && span.kind == IntervalKind::Open {
                 continue;
             }
             let split = !domains.is_empty()
@@ -203,7 +230,7 @@ pub fn report_with_sites(
                                 label: if host.is_empty() {
                                     "Zen · Unknown site".into()
                                 } else {
-                                    host.into()
+                                    browser::desktop_site_label(host)
                                 },
                                 open: None,
                                 focus: vec![0; bins.len()],
@@ -212,7 +239,7 @@ pub fn report_with_sites(
                         });
                     }
                     ensure!(at >= last_end, "Overlapping foreground history");
-                    if days == 1 {
+                    if days == 1 || for_memories {
                         if let Some((app, _, end)) = visits.last_mut()
                             && *app == index
                             && *end == at
@@ -222,7 +249,8 @@ pub fn report_with_sites(
                             visits.push((index, at, stop));
                         }
                     }
-                    if at == last_end
+                    if !for_memories
+                        && at == last_end
                         && let Some(origin) = previous
                         && origin != index
                     {
@@ -247,6 +275,7 @@ pub fn report_with_sites(
             .map(|((a, b), count)| (a, b, count))
             .collect();
         Ok(Flow {
+            filtered: !config.display.hidden_apps.is_empty(),
             tracker: storage.tracking_status(config, now)?.tracker,
             background_audio,
             bins,
@@ -296,8 +325,8 @@ mod tests {
         assert_eq!(split.zen_sites, Some("split"));
         let index = |label: &str| split.apps.iter().position(|a| a.label == label).unwrap();
         let (first, second, unknown, firefox) = (
-            index("first.example"),
-            index("second.example"),
+            index("First"),
+            index("Second"),
             index("Zen · Unknown site"),
             index("Firefox"),
         );
@@ -305,6 +334,8 @@ mod tests {
         assert_eq!(split.apps[second].focus[1], 80); // confirmation expires at 715
         assert_eq!(&split.apps[unknown].focus[..2], &[30, 65]);
         assert_eq!(split.apps[first].open, None);
+        assert_eq!(split.apps[first].key, "zen-site:first.example");
+        assert_eq!(split.apps[second].key, "zen-site:second.example");
         assert_eq!(split.apps[index("Zen Browser")].open, Some(1200));
         assert!(!serde_json::to_string(&split)?.contains("other.example"));
         assert_eq!(
@@ -313,15 +344,78 @@ mod tests {
         );
         assert_eq!(split.switches.len(), 4);
         assert!(split.switches.contains(&(first, second, 1)));
+        let grouped = serde_json::to_string(&memories::report(&reader, &config, date, false)?)?;
+        assert!(!grouped.contains(".example"));
+        let sites = serde_json::to_string(&memories::report(&reader, &config, date, true)?)?;
+        assert!(sites.contains("\"Second\""));
+        assert!(!sites.contains("second.example"));
+        assert!(!sites.contains("Unknown site"));
+        assert!(!sites.contains("other.example"));
         for i in 0..plain.bins.len() {
             let total = |r: &Flow| r.apps.iter().map(|a| a.focus[i]).sum::<i64>();
             assert_eq!(total(&plain), total(&split));
         }
         config.privacy.browser_domains = false;
+        assert_eq!(
+            serde_json::to_string(&memories::report(&reader, &config, date, true)?)?,
+            grouped
+        );
         let disabled = report_with_sites(&reader, &config, date, date, true)?;
         assert_eq!(disabled.zen_sites, Some("disabled"));
         assert_eq!(disabled.visits, plain.visits);
         assert!(!serde_json::to_string(&disabled)?.contains(".example"));
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_apps_are_recorded_and_restorable_without_connecting_visits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("history.db");
+        let path = dir.path().join("config.toml");
+        let config = Config::default();
+        let date = clock::local_now().date_naive() - Days::new(2);
+        let start = activity::midnight(date)?;
+        let revision = crate::settings::read(&path)?["revision"].clone();
+        let patch = serde_json::json!({"revision":revision,"hidden_apps":["Zen-Bin","ZEN"]});
+        let saved = crate::settings::update(&path, &patch.to_string())?;
+        assert_eq!(saved["values"]["hidden_apps"], serde_json::json!(["zen"]));
+        let filtered = Config::load(Some(&path))?;
+        let mut writer = Storage::open(Some(&db), &filtered)?;
+        for (app, a, b) in [("a", 0, 60), ("zen-browser", 60, 180), ("b", 180, 240)] {
+            let id = writer.start_interval(IntervalKind::Focused, app, None, None, start + a)?;
+            writer.close_interval(id, start + b)?;
+        }
+        writer.record_browser_domain("zen", "zen", "secret.example", start + 60)?;
+        writer.record_media_snapshot("system", &[("zen".into(), String::new())], start, 300)?;
+        let reader = Storage::open_read_only(Some(&db), &filtered)?;
+        let flow = report_with_sites(&reader, &filtered, date, date, true)?;
+        assert!(flow.filtered);
+        assert_eq!(flow.apps.len(), 2);
+        assert_eq!(flow.visits.len(), 2);
+        assert!(flow.switches.is_empty());
+        assert_eq!(flow.bins[0].observed, 240);
+        assert_eq!(flow.background_audio, 0);
+        assert_eq!(reader.totals_all_time()?.len(), 2);
+        let raw = reader.raw_export_between(start, start + 240)?;
+        assert_eq!(raw.intervals.len(), 3);
+        assert_eq!(raw.browser_domain_intervals.len(), 1);
+        assert_eq!(raw.media_intervals.len(), 1);
+        let album = serde_json::to_string(&memories::report(&reader, &filtered, date, true)?)?;
+        assert!(!album.contains("secret.example"));
+        let picker = crate::settings::visibility(&path, Some(&db))?;
+        assert!(picker["apps"]["zen"].is_string());
+        assert!(!picker.to_string().contains("secret.example"));
+        assert!(crate::settings::update(&path, &patch.to_string()).is_err());
+        let restore = serde_json::json!({"revision":saved["revision"],"hidden_apps":[]});
+        crate::settings::update(&path, &restore.to_string())?;
+        let restored = Config::load(Some(&path))?;
+        let reader = Storage::open_read_only(Some(&db), &restored)?;
+        let visible = report(&reader, &config, date, date)?;
+        assert!(!visible.filtered);
+        assert_eq!(visible.apps.len(), 3);
+        assert_eq!(visible.switches.len(), 2);
+        assert_eq!(visible.bins[0].observed, 240);
+        assert!(visible.background_audio > 0);
         Ok(())
     }
 

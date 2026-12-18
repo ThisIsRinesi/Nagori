@@ -4,6 +4,10 @@ Nagori turns your PC history into a record you can play. Drag across the grooves
 
 Press 1–6 to explore the same history in six ways. Connections maps switches, Mosaic compares time shares, and Rhythm shows when each app was active. Night Sky turns visits into constellations. Bloom grows a bouquet from your history, one petal per visit. Replay brings you back to the turntable.
 
+Press **M** or **7** for **Memories**. Revisit an old favorite, a pair of apps you kept switching between or a moment from a year ago. Follow the lights, hover a day to find it in the artwork, then press **Enter** to replay the visit. **Alt+Up** takes you back to your place.
+
+Click the date or press **Ctrl+G** to browse a month of miniature rings. Search for an app, choose **Surprise me** to revisit a recorded day, or drag the date left and right to move through time. Pause Replay and switch to Bloom to see the same moment in petals.
+
 ## Install on Linux
 
 Download the **Linux x86-64 archive** and `SHA256SUMS` from [GitHub Releases](https://github.com/ThisIsRinesi/Nagori/releases/latest). The archive includes the desktop viewer, the compiled reporting CLI and the optional collector. It needs glibc 2.39 or newer, Python 3.10 or newer and PySide6 with Qt 6.8 or newer. On Arch Linux the Python bindings are packaged as `pyside6`. Adwaita Sans and Adwaita Mono are optional.
@@ -12,8 +16,8 @@ Recording needs Hyprland, `hyprctl`, systemd user services and `loginctl`. Insta
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xzf nagori-0.3.1-linux-x86_64.tar.gz
-cd nagori-0.3.1-linux-x86_64
+tar -xzf nagori-0.5.0-linux-x86_64.tar.gz
+cd nagori-0.5.0-linux-x86_64
 ./install.sh
 ```
 
@@ -42,9 +46,13 @@ Run `./install.sh` to build and install from source or `./nagori` to try the vie
 
 Use `~/.local/bin/nagori-viewer` in place of `./nagori` after installation.
 
-Nagori follows local wallpaper colors when a supported palette is available. It falls back to its built-in colors automatically. Turn off **Use wallpaper colors** in the three-dot menu or launch with `--builtin-colors` to keep the original palette.
+Click the sliders in the upper right or press **Ctrl+,** to open Settings. Pick an opening view or keep **Last used**. In **App visibility**, select any recorded apps you want to hide and click **Apply changes**. Recording continues. Choose **Show all** and apply to bring back the full history. Raw exports still contain hidden apps.
 
-Press **Z** or choose **Show Zen as websites** in the three-dot menu to see recorded Zen sites individually. This is off by default and lasts for the current session. Use `./nagori --zen-sites` to launch with sites visible.
+The viewer remembers your last chosen view, palette mode, Zen setting and reduced-motion preference. Launch options override them for one session.
+
+Nagori follows local wallpaper colors when a supported palette is available. It falls back to its built-in colors automatically. Turn off **Wallpaper colors** in Settings or launch with `--builtin-colors` to keep the original palette.
+
+Press **Z** or choose **Show Zen as websites** in Settings to see recorded Zen sites individually. This starts off. Nagori remembers your choice across launches, so turn it off before sharing your screen if you want sites hidden. Use `./nagori --zen-sites` to launch with sites visible.
 
 ```sh
 ./nagori --period week
@@ -53,6 +61,7 @@ Press **Z** or choose **Show Zen as websites** in the three-dot menu to see reco
 ./nagori --view night-sky
 ./nagori --view bloom
 ./nagori --view replay
+./nagori --view memories
 ./nagori --reduce-motion
 ./nagori --config /path/to/config.toml --database /path/to/nagori.db
 ```

@@ -46,6 +46,17 @@ class App:
     amounts: list
     tint: str
 
+    @property
+    def domain(self):
+        return (
+            self.key.removeprefix("zen-site:")
+            if self.key.startswith("zen-site:")
+            else ""
+        )
+
+    def matches(self, query):
+        return query in self.name.casefold() or query in self.domain.casefold()
+
 
 class History:
     def __init__(self, report, lens):
@@ -74,7 +85,8 @@ class History:
                     )
                 )
         self.apps.sort(key=lambda a: (-a.seconds, a.name, a.key))
-        self.recolor()
+        for rank, app in enumerate(self.apps):
+            app.tint = ink.colors[min(rank, len(ink.colors) - 1)]
         self.by_id = {a.index: a for a in self.apps}
         self.total = sum(a.seconds for a in self.apps)
         self.totals = [
@@ -86,18 +98,6 @@ class History:
             used = [i for i, n in enumerate(self.totals) if n]
             self.low = max(0, used[0] - 3)
             self.high = min(self.high, used[-1] + 4)
-
-    def recolor(self, picked=None):
-        for rank, app in enumerate(self.apps):
-            app.tint = ink.colors[min(rank, len(ink.colors) - 1)]
-        # Use the freed seventh slot for an app promoted out of Others.
-        if (
-            len(self.apps) > len(ink.colors)
-            and picked
-            and picked.tint == ink.colors[-1]
-        ):
-            self.apps[len(ink.colors) - 2].tint = ink.colors[-1]
-            picked.tint = ink.colors[-2]
 
     def tick(self, i, detail=False):
         b = self.bins[i]
@@ -140,3 +140,31 @@ class History:
             pair = (a if a in visible else -1, b if b in visible else -1)
             routes[pair] = routes.get(pair, 0) + count
         return routes
+
+
+class AppColors:
+    """Keep familiar colors as rankings change without storing any app IDs on disk."""
+
+    def __init__(self):
+        self.slots = {}
+
+    def apply(self, h, picked=None):
+        palette = ink.colors[:-1]
+        shown = h.apps[: len(palette)]
+        if picked and picked not in shown:
+            shown[-1] = picked
+        free = list(range(len(palette)))
+        assigned = {}
+        for app in shown:
+            slot = self.slots.get(app.key)
+            if slot in free:
+                assigned[app.key] = slot
+                free.remove(slot)
+        for app in shown:
+            if app.key not in assigned and app.index != -1 and free:
+                assigned[app.key] = free.pop(0)
+        if len(self.slots) > 512:
+            self.slots.clear()
+        self.slots.update(assigned)
+        for app in h.apps:
+            app.tint = ink.colors[assigned.get(app.key, -1)]

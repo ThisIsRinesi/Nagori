@@ -8,7 +8,7 @@ The app menu entry opens **Nagori**. Its desktop actions open Bloom or Replay di
 
 The user service `nagorid.service` waits for a Hyprland session and starts the collector with the current compositor and Wayland display. With multiple Hyprland sessions it uses the user manager’s matching signature, or waits for a single unambiguous session. The viewer never starts the collector itself.
 
-- Use `~/.local/bin/nagori-setup --status` for the installation location and service status. The service can be active while waiting for Hyprland. Open the viewer menu to check whether the tracker is reporting. See recent service messages with `journalctl --user -u nagorid.service -n 30`.
+- Use `~/.local/bin/nagori-setup --status` for the installation location and service status. The service can be active while waiting for Hyprland. Open Settings to check whether the tracker is reporting. See recent service messages with `journalctl --user -u nagorid.service -n 30`.
 - To stop or resume recording for this session, use `systemctl --user stop nagorid.service` or `systemctl --user start nagorid.service`. To disable or enable recording across logins, use `systemctl --user disable --now nagorid.service` or `systemctl --user enable --now nagorid.service`.
 - If a database writer or an active or enabled `nagori.service` or `nagorid.service` is detected on first install, setup leaves it alone. Manage that collector with its original tools. Back up history before switching. Never run two collectors on the same database.
 - Upgrade by running the new release’s installer. Setup checks the installed files against its receipt and refuses conflicting or locally edited files. It preserves the managed service’s enabled and running states.
@@ -18,9 +18,34 @@ The user service `nagorid.service` waits for a Hyprland session and starts the c
 
 Run `./nagori` to see today, or supply `--date YYYY-MM-DD` for a previous local day. Day, Week, Month and Year span 1, 7, 30 and 365 local dates respectively. Today ends at report time. Use the arrows or Alt+Left and Alt+Right to step by a whole period.
 
+### Travel through time
+
+Click the date or press **Ctrl+G**. Each ring represents a day. The arcs divide focused time between applications, and a thicker ring means more focus time relative to the busiest day in the month. A dotted circle marks a day with no coverage. An empty solid disc means the tracker observed the day but there was no matching focus. Hover a date to see its duration and leading app.
+
+- Type part of an application name to filter the rings. With Zen attribution enabled you can also search recorded domains. Press Enter in the search field to open the first match. **Surprise me** chooses a random day with matching activity in the displayed month.
+- Use the arrow keys in the day grid, Enter to open a date, Page Up or Page Down to change months, and Escape to close. Scroll over the grid to change months.
+- Drag or scroll over the header date to step through the current period. In a longer period, click the timeline to open a day. Double-click in Replay or Bloom, where a single click seeks instead. Press **Alt+Up** to return to the previous range.
+- The viewer preloads adjacent days in memory. It caches up to nine day reports within 8 MiB, with a 15-second lifetime for today and five minutes for past days. F5 clears the cache and rereads the report. Switching Zen attribution clears the cache as well.
+
+### Settings
+
+Click the sliders at the top right, press **Ctrl+,** or start Nagori with `--settings`. Press Escape or click outside the panel to close it. **General** includes wallpaper colors, reduced motion, Zen attribution and a choice of opening view. Choose **Last used** to remember the selected tab. A launch flag such as `--view bloom` overrides the opening view for one launch. The bottom of the panel shows tracker and browser status when there is enough room.
+
+**App visibility** lists recorded app identities, even outside the current date range. Search by name or window class. Click a row or focus the list and press Space to change its visibility. **Hidden** filters the list to hidden entries. **Show all** restores every app, including entries outside the current search. Choose **Apply changes** to save the list or **Discard** to undo pending edits. If another program changes the configuration first, reload the list and try again.
+
+Hiding apps changes historical and future reports. The graphs, calendar, Replay, Memories and app totals omit hidden apps. A hidden visit between two visible apps does not create a switch. Hiding Zen also hides its sites. Recording continues normally, including domain capture when enabled. Showing an app again restores its recorded history. **Raw exports, backups and the database still contain hidden activity.**
+
+The report filter uses normalized app classes in `[display].hidden_apps` in the selected `config.toml`. This setting follows the config path even with a custom database. Use an explicit `--config` for a separate filter. The settings writer checks for concurrent edits and replaces the config atomically. The visibility list itself contains app identities, so treat that file as private.
+
+### Viewer preferences
+
+The viewer stores the opening view, last selected tab, Zen attribution, wallpaper palette mode and reduced-motion setting in `$XDG_CONFIG_HOME/nagori/viewer.json`. It writes that file atomically with owner-only permissions. It stores no dates, queries, app names or sites there. Launch flags apply to that session. A custom database or collector configuration path isolates the viewer from normal preferences. System reduced motion takes priority.
+
+Colors follow familiar apps within the session as their rankings change, subject to the available palette. Moving between Replay and Bloom carries the timeline position and pause state. In a gap Replay seeks to the next recorded visit where possible. Other graphs retain the timeline marker while you explore the same selection. Continuous motion follows the display refresh rate up to 144 Hz and pauses when the window is hidden or Qt reports it is no longer exposed.
+
 ## Choose a view
 
-Use the selector above the graph, or press 1–6. Changing views keeps the period and selected application. Replay opens by default. Use the view name to start elsewhere, for example `./nagori --view connections`.
+Use the selector above the graph. Keys 1–6 switch graphs while keeping the period and selected application. Key 7 opens Memories for the year ending on the last date in that period. Replay opens on first launch. Use the view name to start elsewhere, for example `./nagori --view connections`.
 
 The tabs stay above the scrolling content. On narrow tiles they show icons, with names and shortcuts on hover. Follow an app’s color as ribbons carry it into the next view, including the rings of Replay. When entering Bloom, the ribbons narrow along the growing stems before the petals open. The moving shapes illustrate the transition. Read proportions from the settled graph. Switching again blends the visible frame into your latest choice.
 
@@ -55,11 +80,35 @@ Day follows recorded foreground visits in order. Adjacent intervals for the same
 
 Week, Month and Year play highlights. Each interval with activity features the app with the most recorded foreground seconds in that interval. When an app is selected, only intervals containing that app play. The displayed duration is its time within the interval. The same highlight mode works with older day reports lacking visits.
 
+### 7 · Memories
+
+Press **M** or **7**, or launch with `./nagori --view memories`. The date at the top is the end of the album. The date beside the artwork is the visit you can replay. To explore a different year, choose an earlier end date in the calendar.
+
+- Use Left and Right to browse or **R** to shuffle. Press **Enter** or **Replay moment** to open the recorded visit. **Alt+Up** returns to your place in the album.
+- Each bright bead represents a day with matching focus. The star marks the selected day. The moving lights illustrate the story. Hover a bar to see the date, duration and corresponding bead. Click a bar with activity to replay that day.
+- The chart shows up to 29 dates around the visit, shifted to fit inside the album. Heights compare daily focus for the featured app, both apps for a pair, or all apps for a rabbit hole. A small rounded mark means zero matching focus. A dash means no coverage.
+
+Nagori selects up to 18 memories from foreground visits, starting on the same date a year earlier and including the end date. For February 29 it looks back 365 days and skips the anniversary. It uses only recorded observations. A gap in tracking cannot tell you whether you used an app.
+
+| Memory | Evidence |
+| --- | --- |
+| On this day | The longest visit on the anniversary date. |
+| Old friends | Two consecutive recorded dates for an app at least 14 days apart, with a minute or more on each date. |
+| In tandem | At least two direct switches in each direction in a day. Exchanges concentrated on one date get more weight. |
+| Rabbit hole | At least seven consecutive visits to at least three apps or sites over 5–90 minutes, without a break or a change of date. |
+| First sighting | The earliest visit in this album for an app seen on at least three dates for at least 15 minutes total. The app may have appeared before this window. |
+| A brief fascination | At least 75% of an app’s recorded focus within 14 days, spanning at least three active dates and ending at least a week before the album ends. It needs an hour of focus across the album. |
+| A moment in time | A single long visit, available even with a short history. |
+
+The read-only CLI report is `nagori-cli memories --through YYYY-MM-DD`. Add `--zen-sites` to include confirmed Zen domains when permitted. Unidentified sites never headline a memory. Reports include app labels, visit times and nearby daily totals. Treat them as private. Nagori calculates the album locally on demand and does not save a separate copy.
+
 ## Zen websites
 
-Press **Z** or toggle **Show Zen as websites** in the three-dot menu. The setting applies across views and date ranges until you close the viewer. It starts off unless you launch with `./nagori --zen-sites`. The menu shows the number of sites found or explains why sites are unavailable. Press Ctrl+K to select a site grouped under Others.
+Press **Z** or toggle **Show Zen as websites** in Settings. The setting starts off and applies across views, dates and future launches. Use `./nagori --zen-sites` to request site attribution for this launch. Settings explains when no sites are available for a graph. Press Ctrl+K to select a site grouped under Others.
 
 With the toggle on, each recorded Zen domain becomes a separate entry. Nagori removes the leading `www.` and keeps other subdomains separate. The viewer uses the domain confirmations already recorded in Nagori and respects `privacy.browser_domains`. It never consults Zen's history files or fetches site icons.
+
+Graphs and Memories show short names such as **Reddit**, **GitHub** and **News.example** for `reddit.com`, `github.com` and `news.example.co.uk`. The viewer drops the last suffix and recognizes common two-part endings like `.co.uk`. Two domains with the same short name still have separate totals. Hover a site in the Ctrl+K list to see its full domain, or search for the domain in the calendar.
 
 Only the overlap with observed, unpaused Zen foreground time counts. Unconfirmed portions remain under **Zen · Unknown site**. If the period has no recorded Zen domains, Zen stays grouped. Switching directly between sites counts as a switch in this view. The total foreground time stays the same. Other browsers stay grouped.
 
@@ -75,16 +124,16 @@ The viewer checks for a generated palette on launch and about every five seconds
 
 Nagori adjusts contrast and fills in missing or repeated accents to help distinguish applications. Missing, unreadable or invalid palettes fall through to the next source, then to Nagori's built-in colors. The viewer never changes the wallpaper or runs a theme generator.
 
-The three-dot menu shows the current palette source. Uncheck **Use wallpaper colors** to use the built-in colors for this session, or start with `./nagori --builtin-colors`.
+Settings shows the current palette source. Uncheck **Wallpaper colors** to use the built-in colors, or start with `./nagori --builtin-colors`.
 
 ## Shared controls
 
-- Click an app in any view to focus on it. Click again or press Escape to clear the selection.
+- Click an app in a graph to focus on it. Click again or press Escape to clear the selection.
 - Hover an app in a graph to highlight its color on the timeline. While an app is selected, the timeline stays on that app.
 - Press Ctrl+K or click the app selector where available for the full application list. Hover a menu entry for open time.
 - The timeline below the graph stacks colored ribbons by application. Their combined thickness at each interval's centre shows focus relative to the busiest interval. A solid grey line marks missing coverage. Hover to see the total and leading contributors. Select an app to isolate its ribbon. In longer periods, click an interval to open its starting date. Bloom uses a double-click and Replay uses the timeline for seeking.
-- Moving highlights indicate switch direction in Connections. Press Space or choose Reduce motion in the menu to make graph, selector and total changes immediate. This also stops any animation already in progress. Launch with `--reduce-motion` to keep motion off. All counts and comparisons remain available.
-- F5 reloads. Current ranges refresh about once per minute. The three-dot menu shows tracker status and provides a shortcut back to today.
+- Moving highlights indicate switch direction in Connections. Press Space or choose Reduce motion in Settings to make graph, selector and total changes immediate. This also stops any animation already in progress. Launch with `--reduce-motion` to keep motion off. All counts and comparisons remain available.
+- F5 reloads. Current ranges refresh about once per minute. Settings includes a shortcut back to today.
 
 ## Counting
 
@@ -105,7 +154,7 @@ The viewer uses `$XDG_DATA_HOME/nagori/nagori.db` and `$XDG_CONFIG_HOME/nagori/c
 
 The installer runs as your user and asks before enabling a new collector. The managed service uses a private file creation mask and runs without gaining new privileges. The collector restricts database permissions to the owner. History is stored locally in SQLite without application-level encryption. Treat backups, reports and screenshots as private. Uninstalling leaves your history on disk.
 
-The viewer asks for app identities, durations, coverage, tracker state and switch counts. Single-day flow reports also include a visits list when available. Each entry contains the app index and start and exclusive end times in Unix seconds. The graph report excludes window titles and full URLs. Only `flow --zen-sites` requests Zen domains. Its site rows use a `zen-site:` key prefix and a null open duration. App names, domains and timing can reveal private activity. The viewer makes no model requests. Optional CLI narration is disabled by default.
+The viewer reads the activity database without writing to it. The viewer asks for app identities, durations, coverage, tracker state and switch counts. Single-day flow reports also include a visits list when available. Each entry contains the app index and start and exclusive end times in Unix seconds. The graph report excludes window titles and full URLs. The viewer requests Zen domains only with `--zen-sites` in Flow or Memories. Its site rows use a `zen-site:` key prefix and a null open duration. App names, domains and timing can reveal private activity. The viewer makes no model requests. Optional CLI narration is disabled by default.
 
 The collector is a separate writer. Title capture defaults to off. Browser domain capture defaults to enabled when a compatible source is available. Browser history defaults to off. Domain information is separate from application attribution. To explicitly disable these sources in the collector configuration use
 

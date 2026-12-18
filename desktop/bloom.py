@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QPainter, QPen, QPainterPath, QTransform, QPix
 
 from botany import Flower, stem, stem_path, wash
 from history import duration
-from motion import smooth
+from motion import FrameClock, smooth
 from replay import moments
 from theme import ink, font, alpha, MONO
 from views import Diagram
@@ -78,7 +78,9 @@ class Bloom(Diagram):
         self.setAccessibleName(
             "Bloom. Drag the timeline to grow or rewind. P plays or pauses. Left and Right step through visits."
         )
-        self.clock = QTimer(self, interval=33)
+        self.clock = FrameClock(self)
+        self.settled = QTimer(self, interval=100, singleShot=True)
+        self.settled.timeout.connect(self.settle_size)
         self.clock.timeout.connect(self.tick)
         self.playing = False
         self.elapsed = 0
@@ -94,6 +96,9 @@ class Bloom(Diagram):
             and self.history.lens == h.lens
             and self.history.bins[0]["start"] == h.bins[0]["start"]
         )
+        resume = same and not reset and not self.new_tab and self.picked is picked
+        mark = self.seek_mark if resume else None
+        continuing = self.playing if resume else False
         previous = self.marks[self.shown - 1] if same and self.shown else None
         full = same and self.shown == len(self.events)
         super().display(h, picked, False)
@@ -136,6 +141,10 @@ class Bloom(Diagram):
         else:
             self.shown = len(self.events)
         self.new_tab = False
+        if mark is not None:
+            self.seek(mark)
+        elif continuing and previous is not None:
+            self.resume(previous, True)
         self.sync()
 
     def start(self, *, entering=False):
@@ -258,6 +267,36 @@ class Bloom(Diagram):
         position = max(0, min(self.history.high - self.history.low, position))
         self.set_count(bisect_right(self.marks, position), position)
 
+    def resume(self, mark, playing):
+        self.seek(mark)
+        if playing and not self.reduced and self.shown:
+            i = self.shown - 1
+            t = self.events[i]
+            j = min(self.history.high - 1, int(mark) + self.history.low)
+            b = self.history.bins[j]
+            stamp = b["start"] + (mark + self.history.low - j) * (b["end"] - b["start"])
+            portion = min(1, max(0, (stamp - t.start) / (t.end - t.start)))
+            finish = (
+                self.starts[self.shown]
+                if self.shown < len(self.events)
+                else self.length
+            )
+            self.elapsed = self.starts[i] + portion * (finish - self.starts[i])
+            self.stem_seconds, self.stagger = 0.57, 0.014
+            self.seek_mark = None
+            self.floor = self.shown
+            self.last = monotonic()
+            self.playing = self.unfolding = True
+            self.tell_time()
+
+    def settle_size(self):
+        self.size_key = None
+        self.update()
+
+    def resizeEvent(self, event):
+        if self.history and self.size_key:
+            self.settled.start()
+
     def arrange(self):
         key = (self.width(), self.height(), self.devicePixelRatioF())
         if key == self.size_key:
@@ -269,7 +308,12 @@ class Bloom(Diagram):
         for flower, (center, r) in zip(
             self.flowers, layout(w, h - 42, len(self.flowers))
         ):
-            flower.place(center, r, key[2])
+            if self.settled.isActive() and flower.paths:
+                flower.center = center
+                flower.zoom = r / flower.radius
+            else:
+                flower.place(center, r, key[2])
+                flower.zoom = 1
         self.button = QRectF(w * 0.5 - 66, h - 38, 34, 34)
 
     def root(self, flower):
@@ -355,7 +399,7 @@ class Bloom(Diagram):
                     sin(now * 0.81 + f.phase) * f.radius * 0.019,
                     cos(now * 0.74 + f.phase) * f.radius * 0.009,
                 )
-            zoom = growth * (1 + 0.055 * strength)
+            zoom = f.zoom * growth * (1 + 0.055 * strength)
             self.transforms[f.app.index] = (
                 QTransform()
                 .translate(end.x(), end.y())

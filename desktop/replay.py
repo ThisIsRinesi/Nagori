@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QWidget
 from history import App, duration
 from theme import ink, font, MONO, mix, alpha
 from record import artwork, draw_record, circle, vector
-from motion import smooth, tween
+from motion import FrameClock, smooth, tween
 
 
 def draw_badge(icons, p, app, rect):
@@ -117,9 +117,9 @@ class Replay(QWidget):
         self.index = 0
         self.icons = {}
         self.controls = {}
-        self.clock = QTimer(self)
-        self.clock.setTimerType(Qt.TimerType.PreciseTimer)
-        self.clock.setInterval(25)
+        self.clock = FrameClock(self)
+        self.settled = QTimer(self, interval=100, singleShot=True)
+        self.settled.timeout.connect(self.settle_size)
         self.clock.timeout.connect(self.tick)
         self.blend = 1
         self.turn = 0
@@ -314,9 +314,14 @@ class Replay(QWidget):
             return "Playing " + self.picked.name + "   ·   Escape for all apps"
         return "Drag across the record   ·   R for a random moment"
 
-    def resizeEvent(self, event):
+    def settle_size(self):
         self.disc = None
+        self.update()
+
+    def resizeEvent(self, event):
         self.arrange()
+        if self.disc is not None:
+            self.settled.start()
 
     def arrange(self):
         w, h = self.width(), self.height()

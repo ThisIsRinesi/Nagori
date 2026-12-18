@@ -1,5 +1,5 @@
 //! A narrow, database-independent configuration interface for the dashboard.
-use crate::config::Config;
+use crate::{config::Config, identity, steam::SteamResolver, storage::Storage};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,6 +29,7 @@ fn snapshot(text: &str) -> Result<Value> {
         "idle_timeout_seconds": config.tracking.idle_timeout_seconds,
         "pause_on_session_idle": config.tracking.pause_on_session_idle,
         "browser_domains": config.privacy.browser_domains,
+        "hidden_apps": config.display.hidden_apps,
         "discovery_enabled":config.discovery.enabled,"discovery_idle_grace_seconds":config.discovery.idle_grace_seconds,"discovery_store":config.discovery.store,"narration":config.narration
     }}))
 }
@@ -36,10 +37,51 @@ pub fn read(path: &Path) -> Result<Value> {
     snapshot(&contents(path)?)
 }
 
+/// The picker must be able to reveal hidden classes even when every graph is
+/// empty. It needs neither titles nor browser domains.
+pub fn visibility(path: &Path, database: Option<&Path>) -> Result<Value> {
+    let text = contents(path)?;
+    let config: Config = toml::from_str(&text)?;
+    let mut keys = std::collections::BTreeMap::new();
+    let mut steam = SteamResolver::default();
+    let mut status = None;
+    if database.is_none_or(Path::exists) {
+        let storage = Storage::open_read_only(database, &config)?;
+        status = Some(storage.tracking_status(&config, crate::clock::unix_now())?);
+        let mut stmt = storage
+            .conn
+            .prepare("SELECT DISTINCT app_class FROM main.intervals")?;
+        for raw in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            let class = identity::canonical_app_class(&steam.resolve_class(&raw?));
+            let key = identity::visibility_key(&class);
+            keys.entry(key.clone()).or_insert_with(|| {
+                config.app_label(&class, || {
+                    identity::display_name(if key == "zen" { &key } else { &class })
+                })
+            });
+        }
+    }
+    let hidden = config
+        .display
+        .hidden_apps
+        .iter()
+        .map(|name| identity::visibility_key(name))
+        .collect::<std::collections::BTreeSet<_>>();
+    for key in &hidden {
+        keys.entry(key.clone())
+            .or_insert_with(|| config.app_label(key, || identity::display_name(key)));
+    }
+    Ok(
+        json!({"ok": true, "revision":revision(&text),"apps":keys,"hidden_apps":hidden,"status":status}),
+    )
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Patch {
     revision: String,
+    #[serde(default)]
+    hidden_apps: Option<Vec<String>>,
     #[serde(default)]
     narration: Option<crate::narration::NarrationConfig>,
     #[serde(default)]
@@ -70,6 +112,13 @@ pub fn update_stdin(path: &Path) -> Result<Value> {
 }
 pub fn update(path: &Path, input: &str) -> Result<Value> {
     let patch: Patch = serde_json::from_str(input).context("Invalid settings patch")?;
+    if let Some(apps) = &patch.hidden_apps
+        && apps
+            .iter()
+            .any(|key| key.trim().is_empty() || key.chars().any(char::is_control))
+    {
+        bail!("Invalid application class");
+    }
     if patch
         .idle_timeout_seconds
         .is_some_and(|v| !(30..=3600).contains(&v))
@@ -113,6 +162,17 @@ pub fn update(path: &Path, input: &str) -> Result<Value> {
     snapshot(&original)?;
     let mut doc = original.parse::<toml_edit::DocumentMut>()?;
     for (table, key, value) in [
+        (
+            "display",
+            "hidden_apps",
+            patch.hidden_apps.map(|apps| {
+                let keys = apps
+                    .iter()
+                    .map(|name| identity::visibility_key(name))
+                    .collect::<std::collections::BTreeSet<_>>();
+                toml_edit::value(keys.into_iter().collect::<toml_edit::Array>())
+            }),
+        ),
         (
             "discovery",
             "enabled",
@@ -171,7 +231,13 @@ pub fn update(path: &Path, input: &str) -> Result<Value> {
     }
     let mut file = options.open(&temporary)?;
     let _temporary_guard = Cleanup(temporary.clone());
-    if let Ok(metadata) = fs::metadata(path) {
+    // Visibility preferences name recorded applications. Older configurations
+    // may have inherited a shared umask, so keep the new list owner-only.
+    if result["values"]["hidden_apps"]
+        .as_array()
+        .is_some_and(Vec::is_empty)
+        && let Ok(metadata) = fs::metadata(path)
+    {
         file.set_permissions(metadata.permissions())?;
     }
     file.write_all(updated.as_bytes())?;
@@ -195,6 +261,24 @@ pub fn update(path: &Path, input: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn hidden_app_lists_are_private_and_keep_existing_settings() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "# keep\n[privacy]\nbrowser_domains = false\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let before = read(&path).unwrap();
+        let patch = json!({"revision":before["revision"],"hidden_apps":["editor"]});
+        let saved = update(&path, &patch.to_string()).unwrap();
+        assert_eq!(saved["values"]["browser_domains"], false);
+        assert!(fs::read_to_string(&path).unwrap().contains("# keep"));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     #[test]
     fn preserves_comments_and_unrelated_settings_and_rejects_stale_edits() {
         let dir = tempfile::tempdir().unwrap();

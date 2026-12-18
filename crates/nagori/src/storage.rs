@@ -553,7 +553,7 @@ impl Storage {
                     .progress_handler(10000, Some(crate::analysis_control::cancelled))?;
             }
             storage.validate_schema()?;
-            storage.prepare_report_views(_config)?;
+            storage.prepare_report_views(_config, true)?;
             return Ok(storage);
         }
 
@@ -595,12 +595,43 @@ impl Storage {
         };
         storage.migrate()?;
         if mode != StorageOpenMode::ReadWriteIngest {
-            storage.prepare_report_views(_config)?;
+            storage.prepare_report_views(_config, false)?;
         }
         Ok(storage)
     }
 
-    fn prepare_report_views(&self, config: &Config) -> Result<()> {
+    fn prepare_report_views(&self, config: &Config, read_only: bool) -> Result<()> {
+        // Visibility is a presentation choice. Never filter collector or maintenance connections.
+        let filter = if read_only && !config.display.hidden_apps.is_empty() {
+            let hidden: BTreeSet<_> = config
+                .display
+                .hidden_apps
+                .iter()
+                .map(|key| identity::visibility_key(key))
+                .collect();
+            let cache = std::cell::RefCell::new(HashMap::new());
+            let steam = std::cell::RefCell::new(SteamResolver::default());
+            self.conn.create_scalar_function(
+                "nagori_visible",
+                1,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                move |ctx| {
+                    let class = ctx.get_raw(0).as_str()?;
+                    let mut cache = cache.borrow_mut();
+                    if let Some(&visible) = cache.get(class) {
+                        return Ok(visible);
+                    }
+                    let visible = !hidden.contains(&identity::visibility_key(
+                        &steam.borrow_mut().resolve_class(class),
+                    ));
+                    cache.insert(class.to_owned(), visible);
+                    Ok(visible)
+                },
+            )?;
+            " WHERE nagori_visible(app_class)"
+        } else {
+            ""
+        };
         // TEMP views work on read-only connections and never change stored telemetry.
         let grace = config.tracking.heartbeat_seconds.max(15).saturating_mul(3);
         self.conn.create_scalar_function(
@@ -615,10 +646,13 @@ impl Storage {
                         WHEN last_heartbeat_at < nagori_now() - {grace} THEN last_heartbeat_at
                         ELSE NULL END AS ended_at
             FROM daemon_runs ORDER BY id DESC LIMIT 1;
-            CREATE TEMP VIEW report_intervals AS
+            CREATE TEMP VIEW observed_intervals AS
             SELECT id, kind, app_class, window_address, title, workspace, monitor, started_at,
                    COALESCE(ended_at, MAX(started_at, (SELECT ended_at FROM report_live_end))) AS ended_at
             FROM main.intervals;
+            CREATE TEMP VIEW report_intervals AS SELECT * FROM observed_intervals{filter};
+            CREATE TEMP VIEW report_media AS SELECT * FROM main.media_intervals{filter};
+            CREATE TEMP VIEW report_domains AS SELECT * FROM main.browser_domain_intervals{filter};
             CREATE TEMP VIEW report_sessions AS
             SELECT id, kind, source, started_at,
                    COALESCE(ended_at, MAX(started_at, (SELECT ended_at FROM report_live_end))) AS ended_at
@@ -657,7 +691,7 @@ impl Storage {
                 CASE WHEN id = (SELECT MAX(id) FROM daemon_runs)
                      THEN (SELECT ended_at FROM report_live_end) ELSE last_heartbeat_at END) AS ended_at
             FROM daemon_runs
-            UNION ALL SELECT started_at, ended_at FROM report_intervals WHERE ?3
+            UNION ALL SELECT started_at, ended_at FROM observed_intervals WHERE ?3
             UNION ALL SELECT started_at, ended_at FROM report_sessions
             UNION ALL SELECT started_at, ended_at FROM unobserved_intervals WHERE kind = 'sleep'
         ) WHERE started_at < ?2 AND COALESCE(ended_at, ?2) > ?1")?;
@@ -1585,7 +1619,7 @@ impl Storage {
             MAX(started_at,?1),
             MIN(COALESCE(ended_at,?2),
                 COALESCE(last_confirmed_at + 90, ended_at, started_at),?2), started_at
-            FROM browser_domain_intervals
+            FROM report_domains
             WHERE started_at < ?2 AND COALESCE(ended_at,?2) > ?1",
         )?;
         let rows = stmt
@@ -1681,7 +1715,7 @@ impl Storage {
             MAX(focused.started_at,browser.started_at,?1),
             MIN(COALESCE(focused.ended_at,?2),COALESCE(browser.ended_at,?2),
                 COALESCE(browser.last_confirmed_at + 90, browser.ended_at, browser.started_at),?2), browser.started_at
-            FROM report_intervals focused JOIN browser_domain_intervals browser
+            FROM report_intervals focused JOIN report_domains browser
               ON browser.app_class = focused.app_class
              AND browser.started_at < COALESCE(focused.ended_at,?2)
              AND COALESCE(browser.ended_at,?2) > focused.started_at
@@ -3334,7 +3368,7 @@ impl Storage {
 
     pub fn raw_export_between(&self, start: i64, end: i64) -> Result<RawExportRows> {
         Ok(RawExportRows {
-            media_intervals: self.media_intervals_between(start, end)?,
+            media_intervals: self.read_media(start, end, true)?,
             intervals: self.raw_intervals_between(start, end)?,
             session_intervals: self.raw_session_intervals_between(start, end)?,
             system_intervals: self.raw_system_intervals_between(start, end)?,

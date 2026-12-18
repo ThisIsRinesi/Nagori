@@ -9,6 +9,8 @@ pub struct Config {
     #[serde(default)]
     pub privacy: PrivacyConfig,
     #[serde(default)]
+    pub display: DisplayConfig,
+    #[serde(default)]
     pub tracking: TrackingConfig,
     #[serde(default)]
     pub discovery: DiscoveryConfig,
@@ -18,6 +20,12 @@ pub struct Config {
     pub apps: BTreeMap<String, AppConfig>,
     #[serde(default)]
     pub goals: GoalsConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DisplayConfig {
+    #[serde(default)]
+    pub hidden_apps: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -384,6 +392,7 @@ impl Default for Config {
         Self {
             path: default_config_path(),
             privacy: PrivacyConfig::default(),
+            display: DisplayConfig::default(),
             tracking: TrackingConfig::default(),
             discovery: DiscoveryConfig::default(),
             narration: crate::narration::NarrationConfig::default(),

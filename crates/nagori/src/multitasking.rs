@@ -131,7 +131,16 @@ impl Storage {
     }
 
     pub fn media_intervals_between(&self, start: i64, end: i64) -> Result<Vec<MediaInterval>> {
-        let mut stmt = self.conn.prepare("SELECT source,app_class,label,MAX(started_at,?1),MIN(COALESCE(ended_at,?2),last_confirmed_at+ttl,?2) FROM media_intervals WHERE started_at<?2 AND COALESCE(ended_at,last_confirmed_at+ttl)>?1 AND NOT (source='system' AND lower(trim(app_class))='unknown') ORDER BY started_at,id")?;
+        self.read_media(start, end, false)
+    }
+
+    pub(crate) fn read_media(&self, start: i64, end: i64, raw: bool) -> Result<Vec<MediaInterval>> {
+        let table = if raw {
+            "media_intervals"
+        } else {
+            "report_media"
+        };
+        let mut stmt = self.conn.prepare(&format!("SELECT source,app_class,label,MAX(started_at,?1),MIN(COALESCE(ended_at,?2),last_confirmed_at+ttl,?2) FROM {table} WHERE started_at<?2 AND COALESCE(ended_at,last_confirmed_at+ttl)>?1 AND NOT (source='system' AND lower(trim(app_class))='unknown') ORDER BY started_at,id"))?;
         Ok(stmt
             .query_map(params![start, end], |r| {
                 Ok(MediaInterval {
@@ -348,7 +357,7 @@ impl Storage {
     ) -> Result<i64> {
         let mut stmt = self.conn.prepare(
             "SELECT app_class,MAX(started_at,?1),MIN(COALESCE(ended_at,?2),last_confirmed_at+ttl,?2)
-             FROM media_intervals WHERE source='system' AND lower(trim(app_class))!='unknown' AND started_at<?2
+             FROM report_media WHERE source='system' AND lower(trim(app_class))!='unknown' AND started_at<?2
              AND COALESCE(ended_at,last_confirmed_at+ttl)>?1")?;
         let audio = stmt
             .query_map(params![start, end], |r| {
@@ -469,7 +478,7 @@ impl Storage {
     ) -> Result<MultitaskingReport> {
         // Most historical periods predate media tracking: skip loading focus there.
         let has_media: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM media_intervals WHERE source='system' AND lower(trim(app_class))!='unknown' AND started_at<?2 AND COALESCE(ended_at,last_confirmed_at+ttl)>?1)",
+            "SELECT EXISTS(SELECT 1 FROM report_media WHERE source='system' AND lower(trim(app_class))!='unknown' AND started_at<?2 AND COALESCE(ended_at,last_confirmed_at+ttl)>?1)",
             params![start,end], |r| r.get(0))?;
         if !has_media {
             return Ok(MultitaskingReport::default());

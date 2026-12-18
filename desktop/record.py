@@ -96,8 +96,17 @@ def artwork(size, ratio, tracks):
 def draw_record(p, c, r, pic, angle, position, tint, petal_width, preview):
     p.save()
     # Blit the stationary lighting at its native scale before rotating fine details.
-    half = pic.width() / pic.devicePixelRatio() / 2
-    p.drawPixmap(c - QPointF(half, half), pic)
+    side = round(2 * r * 736 / 600 * pic.devicePixelRatio())
+    half = side / pic.devicePixelRatio() / 2
+    if side == pic.width():
+        p.drawPixmap(c - QPointF(half, half), pic)
+    else:
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.drawPixmap(
+            QRectF(c.x() - half, c.y() - half, 2 * half, 2 * half),
+            pic,
+            QRectF(pic.rect()),
+        )
     p.translate(c)
     p.scale(r / 300, r / 300)
     center = QPointF()

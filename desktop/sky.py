@@ -10,7 +10,7 @@ from PySide6.QtCore import QPointF, QRectF, QTimer, Qt
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QRadialGradient
 
 from history import duration
-from motion import smooth
+from motion import FrameClock, smooth
 from replay import moments
 from theme import ink, font, alpha, mix
 from views import Diagram
@@ -54,7 +54,9 @@ class NightSky(Diagram):
         self.setAccessibleName(
             "Night Sky. Hover a star to see its time, click to isolate its app."
         )
-        self.clock = QTimer(self, interval=33)
+        self.clock = FrameClock(self)
+        self.settled = QTimer(self, interval=100, singleShot=True)
+        self.settled.timeout.connect(self.settle_size)
         self.clock.timeout.connect(self.update)
         self.field = None
         self.bin = self.star = None
@@ -100,8 +102,16 @@ class NightSky(Diagram):
         super().motion(reduced)
         self.sync()
 
-    def resizeEvent(self, event):
+    def settle_size(self):
         self.field = None
+        self.update()
+
+    def resizeEvent(self, event):
+        if self.field is not None:
+            if len(self.events) < 20:
+                self.field = None
+            else:
+                self.settled.start()
 
     def arrange(self):
         w, h = self.width(), self.height()
@@ -276,6 +286,14 @@ class NightSky(Diagram):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setOpacity(smooth(self.progress))
+        if (
+            self.settled.isActive()
+            and self.field.size() != self.size() * self.devicePixelRatioF()
+        ):
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            p.drawPixmap(self.rect(), self.field)
+            p.end()
+            return
         p.drawPixmap(0, 0, self.field)
         if self.hover is not None or self.was is not None:
             for app in self.visible_groups:
@@ -308,7 +326,8 @@ class NightSky(Diagram):
         self.update()
 
     def nearest(self, point):
-        if self.field is None:
+        if self.field is None or self.settled.isActive():
+            self.settled.stop()
             self.render_field()
         best = None
         distance = 11
