@@ -1,5 +1,6 @@
 """An in-window settings drawer. App visibility changes only affect reports."""
 
+from datetime import datetime
 import json
 from math import sin
 from zlib import crc32
@@ -38,6 +39,47 @@ from theme import ink, font, mix, alpha, MONO
 KEY = Qt.ItemDataRole.UserRole
 HIDDEN = KEY + 1
 CENTER = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+
+
+def recording_details(status):
+    if not status:
+        return "No activity database yet. Check the selected history or set up recording."
+
+    def timestamp(key):
+        value = status.get(key)
+        if type(value) is not int:
+            return None
+        try:
+            return datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M:%S")
+        except (ValueError, OSError, OverflowError):
+            return None
+
+    tracker = status["tracker"]
+    lines = [{
+        "reporting": "The collector is reporting.",
+        "never-seen": "No collector has reported to this database yet.",
+        "stopped": "The collector stopped.",
+        "stale": "The collector missed its expected heartbeat.",
+        "disconnected": "Tracking lost its connection. Check the Hyprland session.",
+        "locked": "The session is locked.",
+        "idle": "The session is idle.",
+        "sleeping": "The system entered sleep.",
+    }.get(tracker, "Collector state unknown.")]
+    if heartbeat := timestamp("last_heartbeat_at"):
+        lines.append("Last heartbeat · " + heartbeat)
+    if tracker in ("never-seen", "stopped", "stale", "disconnected"):
+        lines.append("For managed installs, check systemctl --user status nagorid.service")
+    browser = status["browser"]
+    if browser == "disabled":
+        lines.append("Browser domain recording is disabled in the configuration.")
+    elif browser == "never-seen":
+        lines.append("No browser reports received yet.")
+    elif browser in ("reporting", "stale"):
+        if browser == "stale":
+            lines.append("No recent browser reports. The browser may be closed.")
+        if report := timestamp("last_browser_report_at"):
+            lines.append("Last browser report · " + report)
+    return "\n".join(lines)
 
 
 def label(text, size=14, weight=500, muted=False):
@@ -311,6 +353,9 @@ class SettingsPanel(QWidget):
         self.start.setAccessibleName("Opening view")
         self.start_menu_popup = QMenu(self)
         setting("Opening view", "When you launch Nagori", self.start)
+        self.present = button("Present", lambda: self.go(w.toggle_presentation))
+        self.present.setToolTip("Toggle presentation mode    Ctrl+Shift+P")
+        setting("Presentation mode", "Hide names, sites and dates · Ctrl+Shift+P", self.present)
         section("HISTORY")
         self.sites = Switch("Show Zen as websites", w, self.sites_changed)
         self.site_text = setting("Show Zen as websites", "", self.sites)
@@ -326,6 +371,11 @@ class SettingsPanel(QWidget):
         )
         self.back = button("Back", lambda: self.go(w.back))
         box.addWidget(self.back)
+        section("RECORDING")
+        self.diagnostics = label("", 13, 500, True)
+        box.addWidget(self.diagnostics)
+        self.check_status = button("Check again", self.fetch)
+        box.addWidget(self.check_status)
         self.warning = label("", 12, 500, True)
         box.addWidget(self.warning)
         box.addStretch()
@@ -404,10 +454,13 @@ class SettingsPanel(QWidget):
             if not self.motion.isEnabled()
             else "Stop autoplay and transitions"
         )
+        self.sites.setEnabled(not w.group_zen)
         self.sites.setChecked(w.zen_sites)
         state = w.history.zen_sites if w.history and w.zen_sites else None
         self.site_text.setText(
-            {
+            "Grouped for this launch by --no-zen-sites"
+            if w.group_zen
+            else {
                 "disabled": "Domain recording is disabled",
                 "unavailable": "No sites recorded in this period",
             }.get(state, "Group visits by confirmed domain")
@@ -614,6 +667,8 @@ class SettingsPanel(QWidget):
                 else:
                     self.populate(data)
             except (ValueError, KeyError, TypeError, AttributeError):
+                if not writing:
+                    self.diagnostics.setText("Couldn’t read recording status. Check the config and database.")
                 self.retry.show()
                 self.revision = None
                 self.status.show()
@@ -655,6 +710,7 @@ class SettingsPanel(QWidget):
         self.apps.clear()
         self.only.setChecked(False)
         self.search.clear()
+        self.diagnostics.setText("Checking recording status…")
         self.status.setText("Reading local settings…")
         self.request("visibility")
         self.refresh()
@@ -663,6 +719,7 @@ class SettingsPanel(QWidget):
         self.saved = set(data["hidden_apps"])
         self.pending = self.saved.copy()
         status = data["status"]
+        self.diagnostics.setText(recording_details(status))
         self.health = (
             (
                 "Tracker  ·  "
@@ -713,6 +770,7 @@ class SettingsPanel(QWidget):
 
     def refresh(self):
         dirty = self.saved != self.pending
+        self.check_status.setEnabled(not dirty and self.process is None)
         self.status.setVisible(self.height() >= 550 or not self.retry.isHidden())
         self.count.setText(
             f"{len(self.saved)} of {self.apps.count()} hidden in reports"

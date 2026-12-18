@@ -97,6 +97,23 @@ def exercise(root, folder):
             w.choose_view(view)
             ready(w)
             require(not w.grab().isNull(), f"Failed to render {view}")
+        w.toggle_presentation()
+        ready(w)
+        for view in (*VIEWS, "Memories"):
+            w.choose_view(view)
+            ready(w)
+            require(w.date_text.text() == "Presenting", "Date exposed")
+            if w.history:
+                require(all(a.name.startswith("App ") and not a.domain for a in w.history.apps),
+                        "Identifying label")
+            else:
+                require(w.album.stamp.text() == "Recorded moment", "Memory time exposed")
+            require(not w.grab().isNull(), f"Failed to present {view}")
+        w.album.play_current()
+        ready(w)
+        require(w.history.presentation and not w.days.cache, "Unmasked replay")
+        w.toggle_presentation()
+        ready(w)
         w.choose_view("Replay")
         # Exercise playback even on a release builder with reduced motion.
         # Only the disposable test window is affected.
@@ -105,6 +122,19 @@ def exercise(root, folder):
             w.change_motion(False)
         require(w.view == "Replay", "Expected Replay")
         require(QTest.qWaitForWindowExposed(w, 3000), "Viewer was not exposed")
+        w.choose_view("Night Sky")
+        w.graph.seek(0)
+        require(w.graph.direct_handoff(), "Missing direct switch")
+        head = w.times.head
+        QTest.qWait(200)
+        require(w.times.head > head, "Night Sky needle stalled")
+        w.toggle_playback()
+        w.step(1)
+        require(w.graph.index == 1 and not w.graph.playing, "Sky step failed")
+        head = w.times.head
+        w.choose_view("Replay")
+        require(abs(w.times.head - head) < 1e-6, "Playback position changed")
+        w.toggle_playback()
         QTest.qWait(500)
         progress = w.player.index, w.player.elapsed
         sizes = set()

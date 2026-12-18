@@ -2,7 +2,7 @@
 
 Nagori turns your PC history into a record you can play. Drag across the grooves to jump between apps, roll the dice for a random moment, or watch the needle follow your day. The turntable is silent.
 
-Press 1–6 to explore the same history in six ways. Connections maps switches, Mosaic compares time shares, and Rhythm shows when each app was active. Night Sky turns visits into constellations. Bloom grows a bouquet from your history, one petal per visit. Replay brings you back to the turntable.
+Press 1–6 to explore the same history in six ways. Connections maps switches, Mosaic compares time shares, and Rhythm shows when each app was active. In Night Sky, the moving star follows direct switches as the timeline needle tracks each visit. Press **P** to pause or drag the timeline to seek. Bloom grows a bouquet from your history, one petal per visit. Replay brings you back to the turntable.
 
 Press **M** or **7** for **Memories**. Revisit an old favorite, a pair of apps you kept switching between or a moment from a year ago. Follow the lights, hover a day to find it in the artwork, then press **Enter** to replay the visit. **Alt+Up** takes you back to your place.
 
@@ -16,8 +16,8 @@ Recording needs Hyprland, `hyprctl`, systemd user services and `loginctl`. Insta
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xzf nagori-0.5.0-linux-x86_64.tar.gz
-cd nagori-0.5.0-linux-x86_64
+tar -xzf nagori-0.5.1-linux-x86_64.tar.gz
+cd nagori-0.5.1-linux-x86_64
 ./install.sh
 ```
 
@@ -47,6 +47,10 @@ Run `./install.sh` to build and install from source or `./nagori` to try the vie
 Use `~/.local/bin/nagori-viewer` in place of `./nagori` after installation.
 
 Click the sliders in the upper right or press **Ctrl+,** to open Settings. Pick an opening view or keep **Last used**. In **App visibility**, select any recorded apps you want to hide and click **Apply changes**. Recording continues. Choose **Show all** and apply to bring back the full history. Raw exports still contain hidden apps.
+
+Press **Ctrl+Shift+P** before sharing your screen. When the header says **Presenting**, app names, site details, dates and clock times are hidden. Counts, durations and patterns remain visible. Press the shortcut again to exit. Launch with `--presentation` to keep it on until you close the window. For just Zen, `--no-zen-sites` keeps websites grouped for one session.
+
+Open **Settings → General → Recording** to see the latest collector heartbeat and browser report. **Check again** refreshes their status.
 
 The viewer remembers your last chosen view, palette mode, Zen setting and reduced-motion preference. Launch options override them for one session.
 

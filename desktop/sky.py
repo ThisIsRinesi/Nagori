@@ -6,12 +6,12 @@ from random import Random
 from time import monotonic
 from zlib import crc32
 
-from PySide6.QtCore import QPointF, QRectF, QTimer, Qt
+from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QRadialGradient
 
 from history import duration
 from motion import FrameClock, smooth
-from replay import moments
+from replay import locate, moments, position_at
 from theme import ink, font, alpha, mix
 from views import Diagram
 
@@ -49,33 +49,102 @@ def flare(p, at, size, tint):
 
 
 class NightSky(Diagram):
+    playhead = Signal(float)
+
     def __init__(self):
         super().__init__()
         self.setAccessibleName(
-            "Night Sky. Hover a star to see its time, click to isolate its app."
+            "Night Sky. Press P to pause or play, use arrows to step. "
+            "Hover a star to see its time, click to isolate its app."
         )
         self.clock = FrameClock(self)
         self.settled = QTimer(self, interval=100, singleShot=True)
         self.settled.timeout.connect(self.settle_size)
-        self.clock.timeout.connect(self.update)
+        self.clock.timeout.connect(self.tick)
         self.field = None
         self.bin = self.star = None
         self.intro.setDuration(850)
-        self.origin = monotonic()
+        self.playing = self.resume_playback = True
+        self.index = 0
+        self.fraction = 0.0
 
     def display(self, h, picked, reset=True):
+        mark = None
+        if (
+            not reset and self.history and self.history.lens == h.lens
+            and self.history.bins[0]["start"] == h.bins[0]["start"]
+        ):
+            mark = self.position() + self.history.low - h.low
         super().display(h, picked, reset)
         self.visible_groups = [picked] if picked else self.groups
         self.bin = self.star = None
         self.events = moments(h, picked, self.visible_groups)
+        self.bin_starts = [b["start"] for b in h.bins]
+        # Summaries have no ordering within a bin. Light its stars together.
+        self.frames = [
+            i for i, t in enumerate(self.events)
+            if not i or t.start != self.events[i - 1].start
+        ]
+        self.queue = [self.events[i] for i in self.frames]
+        self.starts = [t.start for t in self.queue]
+        self.frames.append(len(self.events))
         self.members = defaultdict(list)
         for i, t in enumerate(self.events):
             key = t.app.index if t.app.index in self.by_id else -1
             self.members[key].append(i)
         self.field = None
-        if reset:
-            self.origin = monotonic()
+        self.index, self.fraction = (
+            locate(h, self.queue, self.starts, mark) if mark is not None else (0, 0.0)
+        )
         self.sync()
+
+    def position(self):
+        return position_at(
+            self.history, self.bin_starts, self.queue[self.index], self.fraction
+        )
+
+    def tell_time(self):
+        self.playhead.emit(self.position())
+
+    def tick(self):
+        now = monotonic()
+        track = self.queue[self.index]
+        length = track.length if self.history.visits else 2.0
+        self.fraction += min(0.08, now - self.last) / length
+        self.last = now
+        if self.fraction >= 1:
+            self.change(1)
+        else:
+            self.tell_time()
+            self.update()
+
+    def change(self, delta):
+        self.index = (self.index + delta) % len(self.queue)
+        self.fraction = 0.0
+        self.tell_time()
+        self.preview.emit(None)
+        self.update()
+
+    def seek(self, position):
+        self.index, self.fraction = locate(self.history, self.queue, self.starts, position)
+        self.tell_time()
+        if self.bin is None:
+            self.preview.emit(None)
+        self.update()
+
+    def resume(self, mark, playing):
+        self.playing = playing and not self.reduced
+        self.seek(mark)
+        self.sync()
+
+    def toggle(self):
+        if self.reduced:
+            self.change(1)
+            return
+        self.playing = not self.playing
+        self.sync()
+        self.preview.emit(None)
+        self.update()
 
     def sync(self):
         if (
@@ -84,9 +153,10 @@ class NightSky(Diagram):
             and not self.reduced
             and self.hover is None
             and self.bin is None
-            and len(self.events) > 1
+            and self.playing
         ):
             if not self.clock.isActive():
+                self.last = monotonic()
                 self.clock.start()
         else:
             self.clock.stop()
@@ -99,6 +169,12 @@ class NightSky(Diagram):
         super().hideEvent(event)
 
     def motion(self, reduced):
+        if reduced != self.reduced:
+            if reduced:
+                self.resume_playback = self.playing
+                self.playing = False
+            else:
+                self.playing = self.resume_playback
         super().motion(reduced)
         self.sync()
 
@@ -242,24 +318,32 @@ class NightSky(Diagram):
             p.drawText(label, Qt.AlignmentFlag.AlignCenter, text)
         p.end()
 
+    def direct_handoff(self):
+        if not self.history.visits or self.index + 1 == len(self.queue):
+            return False
+        here, nxt = self.queue[self.index : self.index + 2]
+        return here.end == nxt.start and here.app.index != nxt.app.index
+
     def comet(self, p):
-        t = (monotonic() - self.origin) / 1.46
-        i = int(t) % len(self.events)
+        i, end = self.frames[self.index : self.index + 2]
+        if not self.history.visits:
+            for j in range(i, end):
+                glow(p, self.positions[j], 24, self.events[j].app.tint, 185)
+                flare(p, self.positions[j], 8, ink.text)
+            return
+
         here = self.events[i]
-        end = (i + 1) % len(self.events)
-        nxt = self.events[end]
-        a, b = self.positions[i], self.positions[end]
-        u = smooth((t % 1 - 0.15) / 0.85)
-        if (
-            not end
-            or here.end < nxt.start
-            or here.index == nxt.index
-            and not self.history.visits
-        ):
-            # Never draw a crossing through a tracking gap.
-            p.setOpacity(abs(1 - 2 * u))
-            at = a if u < 0.5 else b
-        else:
+        at = a = self.positions[i]
+        # Dwell on the active star, then arrive at the next star at handoff.
+        remaining = (1 - self.fraction) * here.length
+        u = smooth(max(0, 1 - remaining / 0.72))
+        if self.reduced or self.bin is not None:
+            u = 0
+        if not self.direct_handoff():
+            if self.playing:
+                p.setOpacity(p.opacity() * (1 - u))
+        elif u:
+            b = self.positions[end]
             d = b - a
             bend = QPointF(d.y(), -d.x()) * 0.15
 
@@ -316,7 +400,9 @@ class NightSky(Diagram):
                     self.star is None and t.start < b["end"] and t.end > b["start"]
                 ):
                     p.drawEllipse(self.positions[j], 8, 8)
-        elif self.clock.isActive():
+        if self.hover is None and (
+            self.bin is None or self.queue[self.index].index == self.bin
+        ):
             self.comet(p)
         p.end()
 
@@ -376,5 +462,7 @@ class NightSky(Diagram):
         if current:
             n = len(self.members[current.index])
             return f"{current.name}   ·   {duration(current.seconds)}   ·   {n:,} {'star' if n == 1 else 'stars'}"
-        what = "visit" if self.history.visits else "active interval per group"
-        return f"One star per {what}   ·   Hover to see when"
+        t = self.queue[self.index]
+        if self.history.visits:
+            return f"{t.stamp(self.history)}   ·   {t.app.name}   ·   {duration(t.seconds)}"
+        return f"{t.stamp(self.history)}   ·   Active groups in this interval"

@@ -31,6 +31,8 @@ Click the date or press **Ctrl+G**. Each ring represents a day. The arcs divide 
 
 Click the sliders at the top right, press **Ctrl+,** or start Nagori with `--settings`. Press Escape or click outside the panel to close it. **General** includes wallpaper colors, reduced motion, Zen attribution and a choice of opening view. Choose **Last used** to remember the selected tab. A launch flag such as `--view bloom` overrides the opening view for one launch. The bottom of the panel shows tracker and browser status when there is enough room.
 
+Scroll down in **General** to **Recording** for the last collector heartbeat and browser report in local time. Select **Check again** to refresh the status. An old browser report can mean the browser is closed. A heartbeat confirms that the collector checked in. It can arrive while you are idle.
+
 **App visibility** lists recorded app identities, even outside the current date range. Search by name or window class. Click a row or focus the list and press Space to change its visibility. **Hidden** filters the list to hidden entries. **Show all** restores every app, including entries outside the current search. Choose **Apply changes** to save the list or **Discard** to undo pending edits. If another program changes the configuration first, reload the list and try again.
 
 Hiding apps changes historical and future reports. The graphs, calendar, Replay, Memories and app totals omit hidden apps. A hidden visit between two visible apps does not create a switch. Hiding Zen also hides its sites. Recording continues normally, including domain capture when enabled. Showing an app again restores its recorded history. **Raw exports, backups and the database still contain hidden activity.**
@@ -58,9 +60,11 @@ The tabs stay above the scrolling content. On narrow tiles they show icons, with
 
 **3 · Rhythm** plots each application's focus on a shared time axis and vertical scale. Move across a row to see all app durations for the same interval. A shaded stretch with dashes means there is no tracking coverage. Peak focus shows the largest bin total for all apps or for the current selection. The curves interpolate between bin centres.
 
-**4 · Night Sky** gives each app a constellation. Each star in Day represents one foreground visit. Longer visits glow more brightly. A moving light follows the visits in order and fades across gaps. The fine lines connect nearby stars for the illustration. Hover over a star for its time and duration, or move along the timeline to light up the matching stars. Click a star to fill the sky with that app’s visits.
+**4 · Night Sky** gives each app a constellation. Each star in Day represents one foreground visit. Longer visits glow more brightly. The light and timeline needle follow the same compressed visit clock as Replay. The light flies between stars only for direct handoffs. It fades across gaps, skipped apps and the end of the loop. The fine lines connect nearby stars for the illustration. Hover over a star for its time and duration, or move along the timeline to light up the matching stars. Click a star to fill the sky with that app’s visits.
 
-When only summaries are available, including Week, Month and Year, each app or group gets one star for each interval in which it had focus. The star’s duration is its total in that interval. Select an app to see its own stars. Start here with `./nagori --view night-sky`.
+Press **P** to pause or resume. Drag the timeline to seek and use Left or Right to step. Switch between Night Sky, Replay and Bloom to follow the same moment. Reduced motion keeps the star still and lets you step manually.
+
+When only summaries are available, including Week, Month and Year, stars in the same interval light together because the precise switch order is unknown. Double-click the timeline to open a day. Each app or group gets one star for each interval in which it had focus. The star’s duration is its total in that interval. Select an app to see its own stars. Start here with `./nagori --view night-sky`.
 
 **5 · Bloom** grows a bouquet in the colors of your wallpaper palette. Each flower represents an app or group. In Day, each recorded visit adds one petal. Longer visits reach farther from the center, with length scaled logarithmically up to two hours. When only interval summaries are available, each flower adds a petal for each interval when it had focus. Petals from the same interval open together.
 
@@ -102,9 +106,19 @@ Nagori selects up to 18 memories from foreground visits, starting on the same da
 
 The read-only CLI report is `nagori-cli memories --through YYYY-MM-DD`. Add `--zen-sites` to include confirmed Zen domains when permitted. Unidentified sites never headline a memory. Reports include app labels, visit times and nearby daily totals. Treat them as private. Nagori calculates the album locally on demand and does not save a separate copy.
 
+## Presentation mode
+
+Press **Ctrl+Shift+P** from the main viewer or choose **Present** in General settings before sharing. Wait for **Presenting** to replace the date. Press the shortcut again after sharing to restore the normal view. This also restores your previous Zen display choice.
+
+For a session that stays in presentation mode until the window closes, launch with `./nagori --presentation`. The viewer groups Zen, replaces app names and icons with numbered labels and generic badges, and hides dates and clock times. It clears old transitions and cached days when switching. Calendar and Settings are unavailable while presenting. Use the arrows to travel, **Ctrl+K** for the numbered list, and the usual view and playback keys.
+
+Durations, relative patterns, counts and artwork remain visible. These can reveal habits. Presentation mode only changes this window. Recording continues and the database, raw exports and other windows are unaffected.
+
 ## Zen websites
 
 Press **Z** or toggle **Show Zen as websites** in Settings. The setting starts off and applies across views, dates and future launches. Use `./nagori --zen-sites` to request site attribution for this launch. Settings explains when no sites are available for a graph. Press Ctrl+K to select a site grouped under Others.
+
+Launch with `./nagori --no-zen-sites` to keep Zen grouped even if your saved preference shows websites. The switch and Z shortcut cannot reveal sites during this session. The saved preference and collector configuration stay unchanged. App names, dates and activity times remain visible.
 
 With the toggle on, each recorded Zen domain becomes a separate entry. Nagori removes the leading `www.` and keeps other subdomains separate. The viewer uses the domain confirmations already recorded in Nagori and respects `privacy.browser_domains`. It never consults Zen's history files or fetches site icons.
 
@@ -131,9 +145,9 @@ Settings shows the current palette source. Uncheck **Wallpaper colors** to use t
 - Click an app in a graph to focus on it. Click again or press Escape to clear the selection.
 - Hover an app in a graph to highlight its color on the timeline. While an app is selected, the timeline stays on that app.
 - Press Ctrl+K or click the app selector where available for the full application list. Hover a menu entry for open time.
-- The timeline below the graph stacks colored ribbons by application. Their combined thickness at each interval's centre shows focus relative to the busiest interval. A solid grey line marks missing coverage. Hover to see the total and leading contributors. Select an app to isolate its ribbon. In longer periods, click an interval to open its starting date. Bloom uses a double-click and Replay uses the timeline for seeking.
+- The timeline below the graph stacks colored ribbons by application. Their combined thickness at each interval's centre shows focus relative to the busiest interval. A solid grey line marks missing coverage. Hover to see the total and leading contributors. Select an app to isolate its ribbon. In longer periods, click an interval to open its starting date. Night Sky, Bloom and Replay use a double-click and reserve dragging for seeking.
 - Moving highlights indicate switch direction in Connections. Press Space or choose Reduce motion in Settings to make graph, selector and total changes immediate. This also stops any animation already in progress. Launch with `--reduce-motion` to keep motion off. All counts and comparisons remain available.
-- F5 reloads. Current ranges refresh about once per minute. Settings includes a shortcut back to today.
+- F5 reloads. Current ranges refresh about once per minute. When a read fails, the viewer retries after 5, 10, 20, 40 and then 60 seconds while in view. A successful read resets the delay. Settings includes a shortcut back to today.
 
 ## Counting
 

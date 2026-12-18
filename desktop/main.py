@@ -68,6 +68,7 @@ VIEWS = {
 }
 
 TABS = (*VIEWS, "Memories")
+PLAYBACK = ("Replay", "Bloom", "Night Sky")
 
 
 def stylesheet():
@@ -214,7 +215,16 @@ class Window(QWidget):
         self.preferences = getattr(args, "preferences", None)
         saved = self.preferences.read() if self.preferences else {}
         self.save_failed = False
-        self.zen_sites = args.zen_sites or saved.get("zen_sites", False)
+        self.group_zen = getattr(args, "no_zen_sites", False)
+        self.zen_sites = not self.group_zen and (
+            args.zen_sites or saved.get("zen_sites", False)
+        )
+        self.presentation_locked = getattr(args, "presentation", False)
+        self.presentation = self.presentation_locked
+        self.restore_sites = self.zen_sites
+        self.aliases = {}
+        if self.presentation:
+            self.zen_sites = False
         self.follow_colors = not (
             args.builtin_colors or saved.get("builtin_colors", False)
         )
@@ -370,12 +380,14 @@ class Window(QWidget):
         self.popup = QMenu(self)
         self.popup.setStyleSheet("QMenu {menu-scrollable:1;}")
         self.waiting_for_database = False
+        self.retry_delay = 0
         self.refresh = QTimer(self)
         self.refresh.setInterval(60000)
         self.refresh.timeout.connect(self.refresh_current)
         self.shortcuts = []
         for key, fn in [
             ("F5", self.reload),
+            ("Ctrl+Shift+P", self.toggle_presentation),
             ("Ctrl+G", self.browse_dates),
             ("Alt+Up", self.back),
             ("Z", lambda: self.toggle_zen(not self.zen_sites)),
@@ -401,7 +413,10 @@ class Window(QWidget):
             ],
             ("Space", lambda: self.change_motion(not self.reduced)),
         ]:
-            self.shortcuts.append(QShortcut(QKeySequence(key), self, activated=fn))
+            shortcut = QShortcut(QKeySequence(key), self, activated=fn)
+            if key == "Ctrl+Shift+P":
+                shortcut.setAutoRepeat(False)
+            self.shortcuts.append(shortcut)
         for key in ("Return", "Enter"):
             self.shortcuts.append(
                 QShortcut(
@@ -431,10 +446,8 @@ class Window(QWidget):
         self.selector.select(self.buttons.checkedButton(), False)
         self.times = Times()
         self.player = self.charts.widget(list(VIEWS).index("Replay"))
-        self.player.playhead.connect(self.times.follow)
-        self.charts.widget(list(VIEWS).index("Bloom")).playhead.connect(
-            self.times.follow
-        )
+        for name in PLAYBACK:
+            self.charts.widget(TABS.index(name)).playhead.connect(self.times.follow)
         self.times.seek.connect(self.seek)
         self.times.inspect.connect(self.inspect)
         self.times.drill.connect(self.open_day)
@@ -479,11 +492,11 @@ class Window(QWidget):
         if self.view == "Memories":
             self.album.step(delta)
             return
-        if self.view in ("Replay", "Bloom") and self.history and self.history.total:
+        if self.view in PLAYBACK and self.history and self.history.total:
             self.graph.change(delta)
 
     def toggle_playback(self):
-        if self.view in ("Replay", "Bloom") and self.history and self.history.total:
+        if self.view in PLAYBACK and self.history and self.history.total:
             self.graph.toggle()
 
     def playback(self, action):
@@ -495,7 +508,7 @@ class Window(QWidget):
             self.save_failed = not self.preferences.save(key, value)
 
     def remember_moment(self):
-        if self.history and self.history.total and self.view in ("Replay", "Bloom"):
+        if self.history and self.history.total and self.view in PLAYBACK:
             mark = self.times.head
             if (
                 self.view == "Bloom"
@@ -523,7 +536,7 @@ class Window(QWidget):
             self.player.seek(mark)
             self.player.blend = 1
             self.player.sync_clock()
-        elif self.view == "Bloom":
+        elif self.view in ("Bloom", "Night Sky"):
             self.graph.resume(mark, playing)
         else:
             self.times.head = mark
@@ -628,9 +641,9 @@ class Window(QWidget):
             self.panel.sync()
         if self.view == "Replay" and self.history and self.history.total:
             self.replay_hints()
-        if self.view == "Bloom" and self.history and self.history.total:
+        if self.view in ("Bloom", "Night Sky") and self.history and self.history.total:
             self.describe(self.graph.hover)
-            self.bloom_hints()
+            self.timeline_hints()
         if self.reduced:
             self.month.grid.reveal.stop()
             self.month.grid.update()
@@ -677,8 +690,33 @@ class Window(QWidget):
     def show_menu(self, widget):
         self.popup.popup(widget.mapToGlobal(widget.rect().bottomLeft()))
 
+    def toggle_presentation(self):
+        if self.presentation_locked or self.panel.isVisible():
+            return
+        self.presentation = not self.presentation
+        if self.presentation:
+            self.restore_sites = self.zen_sites
+            self.zen_sites = False
+        else:
+            self.zen_sites = self.restore_sites
+        self.aliases.clear()
+        self.visibility_changed()
+
+    def mask_report(self, report):
+        # Keep labels stable between views without keeping a list of names.
+        def alias(label):
+            number = self.aliases.setdefault(hash(label), len(self.aliases) + 1)
+            return f"App {number:02}"
+
+        for app in report.get("apps", []):
+            app["label"] = alias(app["label"])
+            app["key"] = f"presentation:{hash(app['key'])}"
+        for story in report.get("stories", []):
+            story["names"] = [alias(name) for name in story["names"]]
+            story["presentation"] = True
+
     def toggle_zen(self, enabled):
-        if enabled == self.zen_sites:
+        if self.presentation or self.group_zen or enabled == self.zen_sites:
             return
         self.remember("zen_sites", enabled)
         self.month.hide()
@@ -694,7 +732,8 @@ class Window(QWidget):
         self.load(keep_selection=True)
 
     def menu(self):
-        self.panel.show_panel()
+        if not self.presentation:
+            self.panel.show_panel()
 
     def focusNextPrevChild(self, next):
         if hasattr(self, "panel") and self.panel.isVisible():
@@ -811,6 +850,17 @@ class Window(QWidget):
 
     def update_date(self):
         start, end = period(self.lens, self.offset, self.anchor)
+        self.options.setVisible(not self.presentation)
+        self.date_text.setAccessibleName("Presenting" if self.presentation else "Browse dates")
+        self.next.setEnabled(self.offset < 0)
+        self.prev.setEnabled((start - date.min).days >= PERIODS[self.lens])
+        if self.presentation:
+            self.date_text.setText("Presenting")
+            self.date_text.setToolTip(
+                "Presentation mode for this session" if self.presentation_locked
+                else "End presentation with Ctrl+Shift+P"
+            )
+            return
         text = date_label(start, end)
         self.date_text.setToolTip(
             text + "   ·   Click for calendar or drag to travel   ·   Ctrl+G"
@@ -833,10 +883,10 @@ class Window(QWidget):
                 text, Qt.TextElideMode.ElideMiddle, self.date_text.width()
             )
         )
-        self.next.setEnabled(self.offset < 0)
-        self.prev.setEnabled((start - date.min).days >= PERIODS[self.lens])
 
     def browse_dates(self):
+        if self.presentation:
+            return
         self.days.cancel()
         self.month.open_at(period(self.lens, self.offset, self.anchor)[1])
 
@@ -925,20 +975,24 @@ class Window(QWidget):
         if (
             self.offset == 0
             and self.isVisible()
-            and (self.history or self.view == "Memories")
+            and (self.retry_delay or self.history or self.view == "Memories")
             and not self.reader
             and not self.panel.isVisible()
             and not self.popup.isVisible()
             and not self.month.isVisible()
             and (
                 self.view == "Memories"
-                or (getattr(self.graph, "drag", None) is None
-                    and (self.graph.hover is None or self.anchor != date.today()))
+                or (
+                    getattr(self.graph, "drag", None) is None
+                    and (self.retry_delay or self.graph.hover is None or self.anchor != date.today())
+                )
             )
         ):
             self.load(quiet=True)
 
     def load(self, quiet=False, *, keep_selection=False, travel=0):
+        if not quiet:
+            self.retry_delay = 0
         self.travel = travel
         self.days.cancel()
         self.waiting_for_database = False
@@ -1008,6 +1062,10 @@ class Window(QWidget):
     def fail(self, message):
         self.cancel()
         self.period_change.finish()
+        if self.offset == 0 and not self.waiting_for_database:
+            self.retry_delay = min(60, self.retry_delay * 2 or 5)
+            self.refresh.start(self.retry_delay * 1000)
+            message += f"\nRetrying in {self.retry_delay} seconds."
         self.notice.setText(message)
         self.notice.show()
 
@@ -1019,13 +1077,14 @@ class Window(QWidget):
                     "This period contains conflicting focus records. Choose another date."
                 )
             elif not self.args.database.exists():
+                self.waiting_for_database = True
                 self.fail(
                     "No activity database yet.\n\n"
                     "Run ./install.sh from the release folder to set up recording in Hyprland.\n"
                     "Already installed? Check systemctl --user status nagorid.service.\n\n"
                     "Nagori will refresh when your history appears."
                 )
-                self.waiting_for_database = True
+                self.retry_delay = 0
                 self.refresh.start(5000)
             else:
                 self.fail(
@@ -1037,7 +1096,11 @@ class Window(QWidget):
     def present(self, raw, quiet):
         try:
             report = json.loads(raw)
-            filtered = isinstance(report, dict) and report.get("filtered", False)
+            if not isinstance(report, dict):
+                raise ValueError("Expected a report")
+            if self.presentation:
+                self.mask_report(report)
+            filtered = report.get("filtered", False)
             self.options.setToolTip(
                 "Settings    Ctrl+,   ·   Some apps are hidden"
                 if filtered
@@ -1051,7 +1114,11 @@ class Window(QWidget):
                 if self.offset == 0:
                     self.refresh.start(60000 if stories else 10000)
                 if stories:
-                    position = self.album.position() if quiet and self.album.stories else self.memory_position
+                    position = (
+                        self.album.position()
+                        if quiet and self.album.stories
+                        else self.memory_position
+                    )
                     self.album.display(stories, position, self.reduced)
                     self.notice.hide()
                     self.album.show()
@@ -1064,9 +1131,11 @@ class Window(QWidget):
                         else "No recorded visits in this year. Choose another date to explore."
                     )
                     self.notice.show()
+                self.retry_delay = 0
                 self.period_change.fade(320, self.travel)
                 return
-            data = History(report, self.lens)
+            data = History(report, self.lens, self.presentation)
+            self.retry_delay = 0
         except (ValueError, KeyError, TypeError, IndexError):
             self.fail(
                 "The report format is incompatible. Rebuild Nagori and try again."
@@ -1077,7 +1146,7 @@ class Window(QWidget):
         self.history = data
         if self.panel.isVisible():
             self.panel.sync()
-        if self.lens == "Day":
+        if self.lens == "Day" and not self.presentation:
             day = self.anchor + timedelta(days=self.offset)
             if fetched and self.days.key(day) == self.read_key:
                 self.days.put(day, raw)
@@ -1145,13 +1214,13 @@ class Window(QWidget):
             return
         self.colors.apply(h, self.picked)
         self.graph.display(h, self.picked, reset)
+        self.coverage.setToolTip("")
         self.scope.setAccessibleName("Choose application")
-        self.times.replay = self.view == "Replay"
-        self.times.bloom = self.view == "Bloom"
+        self.times.seekable = self.view in PLAYBACK
         self.times.display(h, self.picked, animate or (reset and not self.reduced))
-        if self.moment and not (self.times.replay or self.times.bloom):
+        if self.moment and not self.times.seekable:
             self.times.head = self.moment[0]
-        if self.times.replay:
+        if self.view == "Replay":
             self.replay_hints()
             self.player.tell_time()
             self.describe(None)
@@ -1165,12 +1234,13 @@ class Window(QWidget):
             )
             value = f"{len(h.apps):,}"
         elif self.view == "Night Sky":
+            self.graph.tell_time()
             self.hint.setText("Visits" if h.visits else "Stars")
             value = f"{len(self.graph.events):,}"
         elif self.view == "Bloom":
             self.graph.motion(self.reduced)
             self.graph.tell_time()
-            self.bloom_hints()
+            self.timeline_hints()
             self.describe(None)
             return
         elif self.view == "Rhythm":
@@ -1188,10 +1258,13 @@ class Window(QWidget):
         self.coverage.setText(
             f"{duration(h.observed)} observed    ·    {duration(h.missing)} untracked    ·    {duration(h.audio)} with background audio"
         )
+        if self.view == "Night Sky":
+            self.coverage.setToolTip(self.coverage.text())
+            self.timeline_hints()
         self.graph.motion(self.reduced)
         self.describe(None)
 
-    def bloom_hints(self):
+    def timeline_hints(self):
         self.coverage.setText(
             "Drag the timeline   ·   P   Play / pause   ·   ←  →   Step"
             if not self.reduced
@@ -1223,7 +1296,7 @@ class Window(QWidget):
             not self.reduced
             and self.times.cursor is None
             and not (self.view == "Bloom" and self.graph.playing)
-            and not (self.times.replay and self.player.hover == "Groove")
+            and not (self.view == "Replay" and self.player.hover == "Groove")
             and self.content.isVisible(),
         )
 
@@ -1362,16 +1435,28 @@ def arguments():
         action="store_true",
         help="Start with Nagori’s original palette",
     )
-    parser.add_argument(
+    sites = parser.add_mutually_exclusive_group()
+    sites.add_argument(
+        "--no-zen-sites",
+        action="store_true",
+        help="Keep Zen grouped for this session, overriding the saved choice",
+    )
+    sites.add_argument(
         "--zen-sites",
         action="store_true",
         help="Show confirmed Zen website domains separately",
     )
     parser.add_argument("--reduce-motion", action="store_true")
     parser.add_argument(
+        "--presentation", action="store_true",
+        help="Keep names, sites, dates and clock times hidden throughout this session",
+    )
+    parser.add_argument(
         "--settings", action="store_true", help="Open the settings panel on launch"
     )
     args = parser.parse_args()
+    if args.presentation and (args.settings or args.zen_sites):
+        parser.error("--presentation cannot show settings or Zen sites")
     args.preferences = (
         Preferences(args.config.with_name("viewer.json"), TABS)
         if args.config == parser.get_default("config")

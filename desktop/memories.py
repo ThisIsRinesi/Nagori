@@ -39,6 +39,10 @@ def copy_for(s):
     name = s["names"][0]
     kind = s["kind"]
     length = duration(s.get("seconds", 0))
+    if s.get("presentation") and kind == "reunion":
+        return name, f"Two recorded visits at least two weeks apart. This one lasted {length}."
+    if s.get("presentation") and kind == "spell":
+        return name, f"{length} across {s['days']} days accounted for at least 75% of its recorded focus."
     if kind == "reunion":
         return (
             name,
@@ -112,7 +116,7 @@ class Trace(QWidget):
         )
         day = self.first + timedelta(days=self.hover)
         self.inspected.emit(
-            day.strftime("%b %-d, %Y")
+            (f"Day {self.hover + 1}" if self.story.get("presentation") else day.strftime("%b %-d, %Y"))
             + "   ·   "
             + ("Untracked" if n is None else duration(n))
         )
@@ -169,7 +173,7 @@ class Trace(QWidget):
             p.drawText(
                 QRectF(0, 42, self.width(), 16),
                 align | Qt.AlignmentFlag.AlignVCenter,
-                day.strftime("%b %-d"),
+                f"Day {i + 1}" if self.story.get("presentation") else day.strftime("%b %-d"),
             )
         p.end()
 
@@ -304,7 +308,7 @@ class Memories(QWidget):
         self.name, message = copy_for(s)
         self.heading.setToolTip(self.name)
         self.stamp.setText(
-            datetime.fromtimestamp(s["at"]).strftime("%a, %b %-d, %Y   ·   %H:%M")
+            "Recorded moment" if s.get("presentation") else datetime.fromtimestamp(s["at"]).strftime("%a, %b %-d, %Y   ·   %H:%M")
         )
         self.stamp.setStyleSheet(f"color:{ink.muted}")
         self.detail.setText(message)

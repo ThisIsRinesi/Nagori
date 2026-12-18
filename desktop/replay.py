@@ -24,7 +24,7 @@ def draw_badge(icons, p, app, rect):
         icon = QIcon()
         names = (
             ()
-            if app.key.startswith("zen-site:")
+            if app.key.startswith(("zen-site:", "presentation:"))
             else (app.key, app.key.lower(), app.name.lower().replace(" ", "-"))
         )
         for name in names:
@@ -54,7 +54,7 @@ class Track:
     index: int
 
     def stamp(self, history):
-        if history.visits:
+        if history.visits and not history.presentation:
             return datetime.fromtimestamp(self.start).strftime("%H:%M:%S")
         return history.tick(self.index, True)
 
@@ -95,6 +95,27 @@ def moments(h, picked, groups):
         for a in groups
         if a.amounts[i]
     ]
+
+
+def position_at(history, bin_starts, track, fraction):
+    stamp = track.start + (track.end - track.start) * fraction
+    i = max(0, bisect_right(bin_starts, stamp) - 1)
+    b = history.bins[i]
+    return i - history.low + (stamp - b["start"]) / (b["end"] - b["start"])
+
+
+def locate(history, queue, starts, position):
+    position = max(0, min(history.high - history.low, position))
+    # The ribbon uses equal-width bins even on short local dates.
+    i = min(history.high - 1, int(position) + history.low)
+    b = history.bins[i]
+    stamp = b["start"] + (b["end"] - b["start"]) * (position + history.low - i)
+    j = max(0, bisect_right(starts, stamp) - 1)
+    t = queue[j]
+    if stamp >= t.end and j + 1 < len(queue):
+        j += 1
+        t = queue[j]
+    return j, max(0, min(0.999, (stamp - t.start) / (t.end - t.start)))
 
 
 class Replay(QWidget):
@@ -238,13 +259,9 @@ class Replay(QWidget):
         self.update()
 
     def tell_time(self):
-        track = self.track
-        stamp = track.start + (track.end - track.start) * self.elapsed / track.length
-        i = max(0, bisect_right(self.bin_starts, stamp) - 1)
-        b = self.history.bins[i]
-        self.playhead.emit(
-            i - self.history.low + (stamp - b["start"]) / (b["end"] - b["start"])
-        )
+        self.playhead.emit(position_at(
+            self.history, self.bin_starts, self.track, self.elapsed / self.track.length
+        ))
 
     def jump(self, index, at=0):
         self.from_pos = self.needle()
@@ -265,17 +282,7 @@ class Replay(QWidget):
         self.change(random.randrange(1, len(self.queue)) if len(self.queue) > 1 else 0)
 
     def seek(self, position):
-        position = max(0, min(self.history.high - self.history.low, position))
-        # The ribbon uses equal-width bins even on short local dates.
-        i = min(self.history.high - 1, int(position) + self.history.low)
-        b = self.history.bins[i]
-        stamp = b["start"] + (b["end"] - b["start"]) * (position + self.history.low - i)
-        j = max(0, bisect_right(self.starts, stamp) - 1)
-        t = self.queue[j]
-        if stamp >= t.end and j + 1 < len(self.queue):
-            j += 1
-            t = self.queue[j]
-        self.jump(j, max(0, min(0.999, (stamp - t.start) / (t.end - t.start))))
+        self.jump(*locate(self.history, self.queue, self.starts, position))
 
     def toggle(self):
         if self.reduced:
@@ -575,7 +582,9 @@ class Replay(QWidget):
         write(title.adjusted(badge + 11, 0, 0, 0), t.app.name, size, ink.text, 650)
         p.restore()
         stamp = datetime.fromtimestamp(t.start)
-        if exact:
+        if self.history.presentation:
+            when = f"Visit {self.index + 1}" if exact else "Highlight"
+        elif exact:
             when = (
                 stamp.strftime("%H:%M:%S")
                 + " – "
@@ -665,7 +674,7 @@ class Replay(QWidget):
                     p.setOpacity(0.4 + 0.6 * u)
                 draw_badge(self.icons, p, other.app, QRectF(x + 1, y + 10, 20, 20))
                 write(box.adjusted(32, 0, -86, 0), other.app.name, 15, ink.secondary)
-                at = datetime.fromtimestamp(other.start).strftime(
+                at = "" if self.history.presentation else datetime.fromtimestamp(other.start).strftime(
                     "%H:%M:%S"
                     if exact
                     else "%a %Hh"

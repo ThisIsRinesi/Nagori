@@ -13,6 +13,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtCore import Qt, QElapsedTimer, QPointF, QRectF, QVariantAnimation
 
 from preferences import Preferences
+from settings_panel import recording_details
 from history import period, History, AppColors
 from replay import Replay, tracks
 from timeline import Times
@@ -375,6 +376,77 @@ class DesktopTests(TestCase):
         sky.display(h, None)
         self.assertEqual([t.index for t in sky.events], [0, 0, 2, 2])
         self.assertEqual(sum(t.seconds for t in sky.events), h.total)
+
+    def test_sky_flights_only_follow_direct_handoffs(self):
+        h = self.focus_report(100, [90, 0, 30], [45, 0, 15], [600, 0, 600])
+        h.visits = [(0, 100, 190), (1, 190, 235), (0, 1300, 1330), (1, 1330, 1345)]
+        sky = NightSky()
+        self.addCleanup(sky.close)
+        markers = []
+        sky.playhead.connect(markers.append)
+        sky.display(h, None)
+        self.assertTrue(sky.direct_handoff())
+        sky.seek(0.075)
+        self.assertAlmostEqual(sky.fraction, 0.5)
+        self.assertAlmostEqual(markers[-1], 0.075)
+        sky.change(1)
+        self.assertAlmostEqual(markers[-1], 0.15)
+        self.assertFalse(sky.direct_handoff())
+        sky.seek(1.5)
+        self.assertEqual(sky.index, 2)
+        self.assertEqual(markers[-1], 2)
+        sky.change(1)
+        self.assertFalse(sky.direct_handoff())
+        sky.display(h, h.by_id[0])
+        self.assertFalse(sky.direct_handoff())
+        h.visits = []
+        sky.display(h, None)
+        self.assertEqual(sky.frames, [0, 2, 4])
+        self.assertFalse(sky.direct_handoff())
+        sky.change(1)
+        self.assertEqual(markers[-1], 2)
+
+    def test_sky_needle_tracks_playback_and_paused_seek(self):
+        w = self.viewer()
+        w.change_motion(False)
+        w.choose_view("Night Sky")
+        sky = w.graph
+        self.assertTrue(w.times.seekable)
+        self.assertTrue(sky.clock.isActive())
+        head = w.times.head
+        QTest.qWait(100)
+        self.assertGreater(w.times.head, head)
+        QTest.keyClick(w, Qt.Key.Key_P)
+        self.assertFalse(sky.clock.isActive())
+        w.times.seek.emit(0.75)
+        self.assertEqual(sky.index, 1)
+        self.assertAlmostEqual(sky.fraction, 0.5)
+        self.assertAlmostEqual(w.times.head, 0.75)
+        QTest.keyClick(w, Qt.Key.Key_Left)
+        self.assertEqual(w.times.head, 0)
+        w.times.seek.emit(0.25)
+        w.choose_view("Replay")
+        self.assertFalse(w.player.playing)
+        self.assertAlmostEqual(w.times.head, 0.25)
+        w.choose_view("Night Sky")
+        w.change_motion(True)
+        self.assertFalse(sky.clock.isActive())
+        QTest.keyClick(w, Qt.Key.Key_Right)
+        self.assertAlmostEqual(w.times.head, 0.5)
+        self.assertFalse(sky.clock.isActive())
+
+    def test_sky_uses_actual_bin_lengths_across_boundaries(self):
+        h = self.focus_report(100, [300, 90], [0, 0], [600, 180])
+        h.bins[-1]["end"] = 880
+        h.visits = [(0, 400, 790)]
+        sky = NightSky()
+        self.addCleanup(sky.close)
+        sky.display(h, None)
+        sky.seek(1.25)
+        self.assertAlmostEqual(sky.fraction, 345 / 390)
+        self.assertAlmostEqual(sky.position(), 1.25)
+        sky.display(h, None, False)
+        self.assertAlmostEqual(sky.position(), 1.25)
 
     def test_bloom_seek_selection_and_summary(self):
         h = self.focus_report(100, [90, 0, 30], [45, 0, 0], [600, 0, 600])
@@ -888,6 +960,49 @@ class DesktopTests(TestCase):
         self.assertTrue(w.panel.isVisible())
         self.assertTrue(w.panel.retry.isHidden())
 
+    def test_recording_diagnostics_and_recheck(self):
+        self.assertIn("No activity database", recording_details(None))
+        status = dict(
+            tracker="stale", last_heartbeat_at=1700000000,
+            browser="disabled", last_browser_report_at=1700000120,
+        )
+        details = recording_details(status)
+        self.assertIn("systemctl", details)
+        self.assertIn("Last heartbeat", details)
+        self.assertIn("disabled", details)
+        self.assertNotIn("Last browser report", details)
+        w = self.settings_viewer()
+        p = w.panel
+        self.assertIn("collector is reporting", p.diagnostics.text())
+        backend = w.args.backend
+        backend.write_text(backend.read_text().replace('"reporting"', '"stale"'))
+        p.check_status.click()
+        self.wait_panel(w)
+        self.assertIn("missed", p.diagnostics.text())
+        self.assertIn("No recent browser reports", p.diagnostics.text())
+        p.toggle(p.apps.item(0))
+        self.assertFalse(p.check_status.isEnabled())
+        p.discard()
+        self.assertTrue(p.check_status.isEnabled())
+
+    def test_no_zen_sites_overrides_saved_choice_for_one_session(self):
+        w = self.viewer()
+        args = w.args
+        w.close()
+        args.preferences.save("zen_sites", True)
+        args.no_zen_sites = True
+        window = Window(args)
+        self.addCleanup(window.close)
+        window.show()
+        self.wait_for_report(window)
+        QTest.keyClick(window, Qt.Key.Key_Z)
+        self.assertFalse(window.zen_sites)
+        self.assertNotIn("--zen-sites", window.flow_args(args.date, args.date))
+        window.panel.sync()
+        self.assertFalse(window.panel.sites.isEnabled())
+        self.assertIn("--no-zen-sites", window.panel.site_text.text())
+        self.assertTrue(args.preferences.read()["zen_sites"])
+
     def test_settings_tabs_keyboard_and_drafts(self):
         w = self.settings_viewer()
         p = w.panel
@@ -962,6 +1077,131 @@ class DesktopTests(TestCase):
         self.assertTrue(w.panel.retry.isVisible())
         self.assertFalse(w.panel.apply.isEnabled())
         self.assertFalse(w.args.config.exists())
+
+    def test_presentation_masks_navigation_and_interrupted_transitions(self):
+        w = self.viewer()
+        w.toggle_zen(True)
+        self.wait_for_report(w)
+        w.choose_view("Bloom")
+        w.choose_view("Rhythm")
+        QTest.keyClick(w, Qt.Key.Key_P, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+        self.assertTrue(w.presentation)
+        self.assertIsNone(w.transition.before)
+        self.assertIsNone(w.period_change.before)
+        self.wait_for_report(w)
+        self.assertFalse(w.zen_sites)
+        w.browse_dates()
+        w.menu()
+        w.toggle_zen(True)
+        self.assertFalse(w.month.isVisible() or w.panel.isVisible() or w.zen_sites)
+        self.assertEqual(w.date_text.text(), "Presenting")
+        for name in VIEWS:
+            w.choose_view(name)
+            w.pick(0)
+            self.assertEqual(w.history.apps[0].name, "App 01")
+            self.assertTrue(w.history.apps[0].key.startswith("presentation:"))
+            self.assertNotIn("2024", w.date_text.toolTip())
+            self.assertNotIn(":", w.history.tick(0, True))
+            self.assertFalse(w.grab().isNull())
+        self.assertNotIn(":", w.player.track.stamp(w.history))
+        w.move_period(-1)
+        self.wait_for_report(w)
+        self.assertTrue(w.history.presentation)
+        self.assertFalse(w.days.cache or w.days.pending)
+        w.toggle_presentation()
+        self.wait_for_report(w)
+        self.assertTrue(w.zen_sites)
+        self.assertFalse(w.history.presentation)
+        self.assertEqual(w.history.apps[0].name, "App 0")
+
+    def test_presentation_memories_and_locked_launch(self):
+        w = self.album_viewer(["reunion", "spell", "duet", "trail", "first", "anniversary", "moment"])
+        w.toggle_presentation()
+        self.wait_for_report(w)
+        for _ in w.album.stories:
+            for label in (w.album.stamp, w.album.heading, w.album.detail, w.album.context):
+                text = label.text() + label.toolTip()
+                self.assertNotRegex(text, r"Application|202[34]|[0-9]:[0-9]")
+            w.album.step(1)
+        w.album.play_current()
+        self.wait_for_report(w)
+        self.assertTrue(w.history.presentation)
+        w.back()
+        self.wait_for_report(w)
+        self.assertTrue(w.album.stories[0]["presentation"])
+        w.close()
+        w.args.presentation = True
+        w.args.zen_sites = True
+        locked = Window(w.args)
+        self.addCleanup(locked.close)
+        locked.show()
+        locked.toggle_presentation()
+        self.wait_for_report(locked)
+        self.assertTrue(locked.presentation)
+        self.assertFalse(locked.zen_sites or locked.options.isVisible())
+
+    def test_settings_presentation_action(self):
+        w = self.settings_viewer()
+        w.change_motion(True)
+        w.panel.present.click()
+        self.wait_for_report(w)
+        self.assertTrue(w.presentation)
+        self.assertFalse(w.panel.isVisible())
+
+    def test_background_retry_backoff_and_recovery(self):
+        w = self.viewer()
+        w.go_day(date.today())
+        self.wait_for_report(w)
+        before = w.history
+        backend = w.args.backend
+        valid = backend.read_text()
+        backend.write_text("#!/bin/sh\nexit 1\n")
+        for seconds in (5, 10, 20, 40, 60, 60):
+            w.refresh.timeout.emit()
+            self.wait_for_report(w)
+            self.assertIs(w.history, before)
+            self.assertTrue(w.refresh.isActive())
+            self.assertEqual(w.refresh.interval(), seconds * 1000)
+        w.hide()
+        w.refresh.timeout.emit()
+        self.assertIsNone(w.reader)
+        w.show()
+        backend.write_text(valid)
+        w.refresh.timeout.emit()
+        self.wait_for_report(w)
+        self.assertFalse(w.notice.isVisible())
+        self.assertEqual(w.retry_delay, 0)
+        self.assertIsNot(w.history, before)
+        backend.write_text("#!/bin/sh\necho broken\n")
+        w.anchor -= timedelta(days=1)
+        w.refresh.timeout.emit()
+        self.wait_for_report(w)
+        self.assertIsNone(w.history)
+        self.assertEqual(w.retry_delay, 5)
+        backend.write_text(valid)
+        w.refresh.timeout.emit()
+        self.wait_for_report(w)
+        self.assertTrue(w.history.total)
+        self.assertEqual(w.retry_delay, 0)
+
+    def test_album_retries_after_failed_refresh(self):
+        w = self.album_viewer(["moment", "duet"])
+        stories = w.album.stories
+        valid = "#!/bin/sh\necho '" + json.dumps({"stories": stories}) + "'\n"
+        w.args.backend.write_text(valid)
+        w.go_day(date.today())
+        self.wait_for_report(w)
+        w.album.step(1)
+        w.args.backend.write_text("#!/bin/sh\nexit 1\n")
+        w.refresh.timeout.emit()
+        self.wait_for_report(w)
+        self.assertEqual(w.retry_delay, 5)
+        w.args.backend.write_text(valid)
+        w.refresh.timeout.emit()
+        self.wait_for_report(w)
+        self.assertEqual(w.album.index, 1)
+        self.assertEqual(w.retry_delay, 0)
+        self.assertFalse(w.notice.isVisible())
 
     def test_saved_choices_and_launch_overrides(self):
         w = self.viewer()

@@ -59,7 +59,8 @@ class App:
 
 
 class History:
-    def __init__(self, report, lens):
+    def __init__(self, report, lens, presentation=False):
+        self.presentation = presentation
         self.lens = lens
         self.tracker = report["tracker"]
         self.audio = report["background_audio"]
@@ -100,6 +101,8 @@ class History:
             self.high = min(self.high, used[-1] + 4)
 
     def tick(self, i, detail=False):
+        if self.presentation:
+            return f"Interval {i - self.low + 1}" if detail else ""
         b = self.bins[i]
         at = datetime.fromtimestamp(b["start"]).astimezone()
         end = datetime.fromtimestamp(b["end"]).astimezone()

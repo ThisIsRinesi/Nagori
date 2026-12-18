@@ -40,7 +40,7 @@ class Times(QWidget):
         self.setMouseTracking(True)
         self.setFixedHeight(87)
         self.history = self.cursor = self.cache = None
-        self.replay = self.bloom = False
+        self.seekable = False
         self.head = None
         self.settled = QTimer(self, singleShot=True, interval=100)
         self.settled.timeout.connect(self.settle_size)
@@ -65,7 +65,7 @@ class Times(QWidget):
         self.update()
 
     def follow(self, position):
-        if (self.replay or self.bloom) and self.isVisible():
+        if self.seekable and self.isVisible():
             old = self.head
             self.head = position
             if old is None:
@@ -128,7 +128,7 @@ class Times(QWidget):
             self.sweep.start()
         self.setCursor(
             Qt.CursorShape.PointingHandCursor
-            if self.replay or self.bloom or h.lens != "Day"
+            if self.seekable or h.lens != "Day"
             else Qt.CursorShape.CrossCursor
         )
         self.update()
@@ -151,21 +151,21 @@ class Times(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            if self.replay or self.bloom:
+            if self.seekable:
                 self.seek.emit(event.position().x() / self.width() * len(self.bars))
             elif self.history.lens != "Day":
                 self.drill.emit(self.index(event) + self.low)
 
     def mouseDoubleClickEvent(self, event):
         if (
-            (self.bloom or self.replay)
+            self.seekable
             and self.history.lens != "Day"
             and event.button() == Qt.MouseButton.LeftButton
         ):
             self.drill.emit(self.index(event) + self.low)
 
     def mouseMoveEvent(self, event):
-        if (self.replay or self.bloom) and event.buttons() & Qt.MouseButton.LeftButton:
+        if self.seekable and event.buttons() & Qt.MouseButton.LeftButton:
             self.seek.emit(event.position().x() / self.width() * len(self.bars))
         index = self.index(event)
         if index != self.cursor:

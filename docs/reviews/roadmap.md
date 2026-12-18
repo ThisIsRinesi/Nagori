@@ -18,9 +18,16 @@ Nagori lets people revisit their computer history through motion and color. Keep
 3. Open the source visit in Replay and return to the same memory. Keep Zen attribution optional and compute stories locally without storing another history.
 4. Test the combined 0.4.0 and 0.5.0 changes in the installed app. Wait for hands-on approval before publishing 0.5.0.
 
+## 0.5.1 · Privacy and reliability
+
+1. Show collector and browser diagnostics, including last report times, in the scrollable General settings. Support rechecking without losing visibility edits.
+2. Allow a single launch with Zen attribution locked off, leaving saved preferences and recording unchanged.
+3. Extend presentation privacy to application names, exact times, tooltips and captured frames. Test across all views, navigation and transitions.
+4. Exercise recovery from failed background refreshes and long sessions before release.
+
 ## 0.6.0 · Digital Seasons
 
-Explore changing interests on a continuous landscape spanning months. Let people revisit, name, merge or dismiss suggested chapters.
+Explore changing interests on a continuous landscape spanning months. Let people revisit, name, merge or dismiss suggested chapters. See the [design proposal](digital-seasons.md) for the proposed interaction, evidence rules and acceptance checks.
 
 ## 0.7.0 · Personal artwork
 
