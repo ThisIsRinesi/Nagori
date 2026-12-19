@@ -20,7 +20,6 @@ pub const CONTRACT: u32 = 1;
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Discovery,
-    Chapter,
 }
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -67,7 +66,6 @@ pub struct Input {
     pub contract_version: u32,
     pub target_id: Id,
     pub revision_id: Id,
-    pub chapter_version: Option<i64>,
     pub family: String,
     pub state: DiscoveryState,
     pub lens: String,
@@ -132,11 +130,6 @@ fn family_frames(family: &str, tentative: bool) -> Vec<String> {
             "A familiar activity moves to a different part of the day.",
             "The clock reveals a change the totals alone would miss.",
         ],
-        "chapter" => [
-            "A chapter with a traceable thread.",
-            "The supporting observation gives these dates some context.",
-            "This chapter has evidence you can revisit.",
-        ],
         _ => [
             "A thread worth following through the record.",
             "An observation to explore in its original context.",
@@ -153,7 +146,7 @@ fn safe_name(s: &str) -> bool {
 }
 pub fn input(
     reader: &Reader,
-    kind: Kind,
+    Kind::Discovery: Kind,
     target: &Id,
     pinned: &Id,
     lens: &str,
@@ -167,23 +160,7 @@ pub fn input(
     let d = reader
         .discovery(&r.discovery_id)?
         .ok_or(RepositoryError::NotFound)?;
-    let version = match kind {
-        Kind::Discovery => {
-            ensure!(d.id == *target, "revision identity mismatch");
-            None
-        }
-        Kind::Chapter => {
-            let c = reader.chapter(target)?.ok_or(RepositoryError::NotFound)?;
-            let linked = c.original_revision.as_ref() == Some(pinned)
-                || c.latest_revision.as_ref() == Some(pinned)
-                || reader
-                    .associations(target, None, 100)?
-                    .iter()
-                    .any(|a| a.revision_id.as_ref() == Some(pinned));
-            ensure!(linked, "revision is not chapter evidence");
-            Some(c.version)
-        }
-    };
+    ensure!(d.id == *target, "revision identity mismatch");
     ensure!(
         crate::curious::FAMILIES.contains(&d.analytical_family.as_str())
             || d.analytical_family == crate::living::FAMILY,
@@ -209,11 +186,7 @@ pub fn input(
         .collect();
     let s = &r.evidence.supporting;
     let measurements = composition::measurements(s);
-    let family = if matches!(kind, Kind::Chapter) {
-        "chapter".to_owned()
-    } else {
-        d.analytical_family.clone()
-    };
+    let family = d.analytical_family.clone();
     ensure!(
         r.evidence.method.version == crate::curious::METHOD
             && r.evidence.method.name == d.analytical_family,
@@ -222,14 +195,8 @@ pub fn input(
     let tentative = r.state != DiscoveryState::Established
         || s.get("historical_validity") != Some(&json!("valid"));
     let mut options = if s.get("historical_validity") == Some(&json!("valid")) {
-        composition::frames(
-            &d.analytical_family,
-            &activities,
-            &measurements,
-            matches!(kind, Kind::Chapter),
-            tentative,
-        )
-        .unwrap_or_else(|| family_frames(&family, tentative))
+        composition::frames(&d.analytical_family, &activities, &measurements, tentative)
+            .unwrap_or_else(|| family_frames(&family, tentative))
     } else {
         family_frames(&family, true)
     };
@@ -255,7 +222,6 @@ pub fn input(
         contract_version: CONTRACT,
         target_id: target.clone(),
         revision_id: pinned.clone(),
-        chapter_version: version,
         family,
         state: r.state,
         lens: lens.into(),

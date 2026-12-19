@@ -39,10 +39,6 @@ pub enum Action {
     Init,
     /// Read ownership/schema status without migration.
     Status,
-    Chapter {
-        #[command(subcommand)]
-        action: ChapterCommand,
-    },
     /// Explicitly evaluate bounded deterministic discovery families; never initializes storage.
     Evaluate {
         #[arg(long)]
@@ -73,8 +69,6 @@ pub enum Action {
     },
     /// Cached checkpoint and advisory owner state, without activity access.
     AnalysisStatus,
-    /// Cached Digital Seasons review; never evaluates telemetry or creates storage.
-    Seasons,
     /// Explicitly queue one coalesced request for the next safe idle session.
     RequestAnalysis {
         /// Start promptly without idle/playback waiting; gaming/load limits remain.
@@ -155,84 +149,6 @@ pub struct Edit {
     pub request_id: String,
     #[arg(long)]
     pub expected_version: i64,
-}
-#[derive(Debug, Subcommand)]
-pub enum ChapterCommand {
-    Accept {
-        #[arg(long)]
-        id: String,
-        #[arg(long)]
-        request_id: String,
-        #[arg(long)]
-        discovery: String,
-        #[arg(long)]
-        revision: String,
-    },
-    Decline {
-        #[arg(long)]
-        id: String,
-        #[arg(long)]
-        request_id: String,
-        #[arg(long)]
-        discovery: String,
-        #[arg(long)]
-        revision: String,
-    },
-    UpdateEvidence {
-        #[command(flatten)]
-        edit: Edit,
-        #[arg(long)]
-        revision: String,
-    },
-    Describe {
-        #[command(flatten)]
-        edit: Edit,
-        #[arg(long)]
-        description: String,
-    },
-    Create {
-        /// Caller-generated 128-bit opaque ID: 32 lowercase hex characters.
-        #[arg(long)]
-        id: String,
-        #[arg(long)]
-        request_id: String,
-        #[arg(long)]
-        title: String,
-        #[arg(long)]
-        description: Option<String>,
-        #[command(flatten)]
-        bounds: Bounds,
-    },
-    List {
-        #[arg(long)]
-        after: Option<String>,
-        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u16).range(1..=100))]
-        limit: u16,
-    },
-    Get {
-        #[arg(long)]
-        id: String,
-    },
-    Rename {
-        #[command(flatten)]
-        edit: Edit,
-        #[arg(long)]
-        title: String,
-    },
-    Bounds {
-        #[command(flatten)]
-        edit: Edit,
-        #[command(flatten)]
-        bounds: Bounds,
-    },
-    Archive {
-        #[command(flatten)]
-        edit: Edit,
-    },
-    Restore {
-        #[command(flatten)]
-        edit: Edit,
-    },
 }
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -406,18 +322,6 @@ fn apply(command: &Command, request_id: &str, operation: Operation) -> Result<Va
     // Full input validation still belongs to the repository, inside its transaction.
     Ok(json!({"receipt": Writer::open_existing(&command.store)?.apply(&request)?}))
 }
-fn edit(command: &Command, input: &Edit, edit: ChapterEdit) -> Result<Value> {
-    ensure!(input.expected_version > 0, "invalid expected version");
-    apply(
-        command,
-        &input.request_id,
-        Operation::EditChapter {
-            id: id(&input.id)?,
-            expected_version: input.expected_version,
-            edit,
-        },
-    )
-}
 fn run(command: &Command) -> Result<Value> {
     match &command.action {
         Action::ImportHistory {
@@ -498,115 +402,11 @@ fn run(command: &Command) -> Result<Value> {
             Ok(json!({"repository_schema_version": SCHEMA_VERSION, "created": true}))
         }
         Action::Status => {
-            let _reader = Reader::open(&command.store)?;
+            let reader = Reader::open(&command.store)?;
             Ok(
-                json!({"repository_schema_version": SCHEMA_VERSION, "ownership": "nagori_discovery", "source_identity": "not_bound", "migrations_run": false, "busy_timeout_ms": 250}),
+                json!({"repository_schema_version": reader.schema_version()?, "ownership": "nagori_discovery", "source_identity": "not_bound", "migrations_run": false, "busy_timeout_ms": 250}),
             )
         }
-        Action::Seasons => Reader::open(&command.store)?.snapshot(crate::seasons::review),
-        Action::Chapter { action } => match action {
-            ChapterCommand::UpdateEvidence {
-                edit: input,
-                revision,
-            } => Ok(
-                json!({"receipt":crate::seasons::update(&mut Writer::open_existing(&command.store)?,id(&input.request_id)?,id(&input.id)?,input.expected_version,id(revision)?)?}),
-            ),
-            ChapterCommand::Decline {
-                id: chapter,
-                request_id,
-                discovery,
-                revision,
-            } => Ok(
-                json!({"receipt":crate::seasons::decide(&mut Writer::open_existing(&command.store)?,id(request_id)?,id(chapter)?,&id(discovery)?,&id(revision)?,true)?}),
-            ),
-            ChapterCommand::Accept {
-                id: chapter,
-                request_id,
-                discovery,
-                revision,
-            } => Ok(
-                json!({"receipt":crate::seasons::accept(&mut Writer::open_existing(&command.store)?,id(request_id)?,id(chapter)?,&id(discovery)?,&id(revision)?)?}),
-            ),
-            ChapterCommand::Describe {
-                edit: input,
-                description,
-            } => edit(
-                command,
-                input,
-                ChapterEdit::Describe {
-                    description: if description.is_empty() {
-                        None
-                    } else {
-                        Some(description.clone())
-                    },
-                },
-            ),
-            ChapterCommand::Create {
-                id: entity,
-                request_id,
-                title,
-                description,
-                bounds,
-            } => apply(
-                command,
-                request_id,
-                Operation::CreateUserChapter {
-                    id: id(entity)?,
-                    title: title.clone(),
-                    description: description.clone(),
-                    bounds: bounds.validated()?,
-                },
-            ),
-            ChapterCommand::Get { id: entity } => {
-                let chapter = Reader::open(&command.store)?
-                    .chapter(&id(entity)?)?
-                    .ok_or(RepositoryError::NotFound)?;
-                Ok(json!({"chapter": chapter}))
-            }
-            ChapterCommand::List { after, limit } => {
-                let after = after.as_deref().map(id).transpose()?;
-                let reader = Reader::open(&command.store)?;
-                reader.snapshot(|reader| {
-                    let mut chapters = reader.chapters(after.as_ref(), usize::from(*limit))?;
-                    // A bounded prefix preserves cursor progress, including large authored titles.
-                    loop {
-                        let cursor = chapters.last().map(|c| c.id.clone());
-                        let data = json!({"chapters": chapters, "next_after": cursor, "limit": limit, "pagination": "continue_until_empty"});
-                        if serde_json::to_vec_pretty(&ok(data.clone()))?.len() < MAX_OUTPUT_BYTES { return Ok(data); }
-                        ensure!(chapters.len() > 1, "stored chapter exceeds output bound");
-                        chapters.pop();
-                    }
-                })
-            }
-            ChapterCommand::Rename { edit: input, title } => edit(
-                command,
-                input,
-                ChapterEdit::Rename {
-                    title: title.clone(),
-                },
-            ),
-            ChapterCommand::Bounds {
-                edit: input,
-                bounds,
-            } => edit(
-                command,
-                input,
-                ChapterEdit::SetBounds {
-                    bounds: bounds.validated()?,
-                },
-            ),
-            ChapterCommand::Archive { edit: input } => {
-                edit(command, input, ChapterEdit::SetArchived { archived: true })
-            }
-            ChapterCommand::Restore { edit: input } => edit(
-                command,
-                input,
-                ChapterEdit::SetStatus {
-                    archived: false,
-                    dismissed: false,
-                },
-            ),
-        },
         Action::SourceCheck {
             revision,
             inventory,
@@ -626,7 +426,7 @@ fn run(command: &Command) -> Result<Value> {
             let inventory: Inventory = serde_json::from_slice(&bytes)?;
             let context = inventory.context()?;
             Ok(
-                json!({"check": check_source(&revision, &context), "authority": "caller_asserted_inventory", "limitations": ["No activity dataset identity is established by this command.", "Coverage and capability maps are retained evidence, not compared by this compatibility check.", "No evidence, chapter, or activity record is rewritten."]}),
+                json!({"check": check_source(&revision, &context), "authority": "caller_asserted_inventory", "limitations": ["No activity dataset identity is established by this command.", "Coverage and capability maps are retained evidence, not compared by this compatibility check.", "No evidence or activity record is rewritten."]}),
             )
         }
     }

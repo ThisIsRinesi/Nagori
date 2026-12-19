@@ -16,8 +16,8 @@ from PySide6.QtWidgets import QWidget
 
 from history import duration
 
-from theme import ink, MONO, font
-from motion import tween, FrameClock
+from theme import ink, MONO, font, glow, alpha
+from motion import HOVER_MS, tween, FrameClock
 
 
 def polar(radius, angle):
@@ -97,7 +97,7 @@ class Connections(QWidget):
         self.hover = None
         self.cache = None
         self.previous = None
-        self.blend = tween(self, 165, lambda _: self.update())
+        self.blend = tween(self, HOVER_MS, lambda _: self.update())
         self.intro = tween(self, 610, lambda _: self.update())
         self.blend.finished.connect(self.clear_blend)
         self.reduced = False
@@ -258,7 +258,11 @@ class Connections(QWidget):
             if self.hover is not None
             else (self.picked.index if self.picked else None)
         )
+        for key, (a, b) in self.angles.items():
+            glow(p, c + polar(r * 0.78, (a + b) / 2), r * 0.69,
+                 self.by_id[key].tint, 56 if key == active else 20)
         p.setPen(QPen(QColor(ink.line), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(c, r + 12, r + 12)
         # Marks outside the ring divide the focused total into hundredths.
         for i in range(100):
@@ -281,6 +285,8 @@ class Connections(QWidget):
                 )
             )
             p.drawPath(arc(c, r, a, b))
+            p.setPen(QPen(alpha(ink.text, 104 if key == active else 48), 1))
+            p.drawPath(arc(c, r + min(5, r * 0.018), a, b))
         self.labels(p, c, r, active)
         p.end()
 
@@ -438,7 +444,7 @@ class Connections(QWidget):
         t = monotonic() - self.started
         # Direction is real. These travelling highlights do not encode event time.
         for path, reverse, tint, phase in self.paths:
-            u = (t * 0.33 + phase) % 1.55
+            u = (t * 0.26 + phase) % 1.55
             if u > 1:
                 continue
             start = max(0, u - 0.085)

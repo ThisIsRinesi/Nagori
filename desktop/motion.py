@@ -13,10 +13,13 @@ from PySide6.QtCore import (
     Qt,
     QVariantAnimation,
 )
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPolygonF, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPolygonF, QPen
 from PySide6.QtWidgets import QLabel, QSizePolicy, QWidget, QPushButton
 
 from theme import ink, alpha
+
+
+HOVER_MS = 165
 
 
 def tween(parent, ms, frame, curve=QEasingCurve.Type.OutCubic):
@@ -37,7 +40,7 @@ class Tab(QPushButton):
         self.setAccessibleName(name)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.hover = 0.0
-        self.highlight = tween(self, 145, self.frame)
+        self.highlight = tween(self, HOVER_MS, self.frame)
         self.selector = selector
 
     def frame(self, value):
@@ -69,7 +72,7 @@ class Caption(QLabel):
         super().__init__()
         self.setTextFormat(Qt.TextFormat.PlainText)
         self.shift = tween(
-            self, 180, lambda _: self.update(), QEasingCurve.Type.InOutCubic
+            self, 320, lambda _: self.update(), QEasingCurve.Type.InOutCubic
         )
 
     def settle(self):
@@ -87,6 +90,18 @@ class Caption(QLabel):
 
     def paintEvent(self, event):
         p = QPainter(self)
+        box = QRectF(self.rect())
+        if self.alignment() & Qt.AlignmentFlag.AlignLeft:
+            # The same three strands as the Nagori mark, leading into the readout.
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            mid = box.center().y()
+            for i, tint in enumerate(ink.colors[:3]):
+                p.setPen(QPen(QColor(tint), 1.55, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                y = mid + 3 * (i - 1)
+                line = QPainterPath(QPointF(1, y))
+                line.cubicTo(8, y - 10, 14, y + 10, 21, y)
+                p.drawPath(line)
+            box.setLeft(31)
         p.setPen(QColor(ink.secondary))
         u = (
             self.shift.currentValue()
@@ -94,23 +109,24 @@ class Caption(QLabel):
             else 1
         )
         if u < 1:
-            p.setOpacity(1 - u)
-            p.drawText(
-                QRectF(self.rect()).translated(0, -10 * u), self.alignment(), self.old
-            )
-        p.setOpacity(u)
-        p.drawText(
-            QRectF(self.rect()).translated(0, 10 * (1 - u)),
-            self.alignment(),
-            self.text(),
+            p.setOpacity(1 - smooth(u / 0.55))
+            self.draw_line(p, box, self.old)
+        p.setOpacity(smooth((u - 0.38) / 0.62))
+        self.draw_line(p, box, self.text())
+
+    def draw_line(self, p, box, text):
+        visible = self.fontMetrics().elidedText(
+            text, Qt.TextElideMode.ElideMiddle, max(0, int(box.width()) - 2)
         )
+        p.drawText(box, self.alignment(), visible)
 
 
 class Selector(QWidget):
     """Keep the indicator attached to the button even when tiling changes."""
 
-    def __init__(self):
+    def __init__(self, *, navigation=False):
         super().__init__()
+        self.navigation = navigation
         self.active = None
         self.reduced = False
         self.glide = tween(
@@ -157,18 +173,25 @@ class Selector(QWidget):
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(QPen(alpha(ink.text, 24), 1))
-        p.setBrush(QColor(ink.subtle))
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 13, 13)
+        if not self.navigation:
+            p.setPen(QPen(alpha(ink.text, 24), 1))
+            p.setBrush(QColor(ink.subtle))
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 13, 13)
         p.setPen(Qt.PenStyle.NoPen)
         for tab in self.findChildren(Tab):
             if tab != self.active and tab.hover:
                 p.setBrush(alpha(ink.text, round(16 * tab.hover)))
                 p.drawRoundedRect(QRectF(tab.geometry()), 9, 9)
         rect = self.position()
-        p.setBrush(QColor(ink.selection))
-        p.setPen(QPen(alpha(ink.colors[0], 54), 1))
-        p.drawRoundedRect(rect, 9, 9)
+        if self.navigation:
+            p.setBrush(alpha(ink.colors[0], 21))
+            p.drawRoundedRect(rect, 9, 9)
+            p.setBrush(QColor(ink.colors[0]))
+            p.drawRoundedRect(QRectF(rect.left() + 9, rect.bottom(), rect.width() - 18, 2), 1, 1)
+        else:
+            p.setBrush(QColor(ink.selection))
+            p.setPen(QPen(alpha(ink.colors[0], 54), 1))
+            p.drawRoundedRect(rect, 9, 9)
 
 
 class Metric(QLabel):

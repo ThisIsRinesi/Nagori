@@ -12,7 +12,7 @@ from PySide6.QtGui import (
     QPainterPath,
 )
 
-from theme import alpha, mix, ink
+from theme import alpha, mix, ink, lit_tint
 
 
 def vector(radius, angle):
@@ -31,7 +31,7 @@ def ring(p, center, r, tint, width=1):
     p.drawEllipse(center, r, r)
 
 
-def artwork(size, ratio, tracks):
+def artwork(size, ratio, tracks, edges):
     side = round(size * ratio * 736 / 600)
     pic = QPixmap(side, side)
     pic.setDevicePixelRatio(ratio)
@@ -41,11 +41,12 @@ def artwork(size, ratio, tracks):
     p.scale(side / ratio / 736, side / ratio / 736)
     p.translate(368, 368)
     c = QPointF()
-    glow = QRadialGradient(c, 368)
-    glow.setColorAt(0, alpha(ink.colors[0], 60))
-    glow.setColorAt(0.78, alpha(ink.colors[0], 31))
+    # Fade inside the artwork margin so the halo stays round on narrow tiles.
+    glow = QRadialGradient(c, 324)
+    glow.setColorAt(0.89, alpha(ink.colors[0], 44))
+    glow.setColorAt(0.96, alpha(ink.colors[0], 14))
     glow.setColorAt(1, alpha(ink.colors[0], 0))
-    circle(p, c, 368, glow)
+    circle(p, c, 324, glow)
     shadow = QRadialGradient(0, 8, 314)
     shadow.setColorAt(0.91, alpha("#000000", 190))
     shadow.setColorAt(1, alpha("#000000", 0))
@@ -53,27 +54,24 @@ def artwork(size, ratio, tracks):
     circle(p, c, 298, QColor("#0b0b10"))
     ring(p, c, 297, QColor("#646269"), 1.4)
     ring(p, c, 292, QColor("#282631"), 3)
-    # Use equal radial slots, sampling very dense histories at display resolution.
-    count = min(len(tracks), side)
-    width = 177 / count
-    for i in range(count):
-        track = tracks[i * len(tracks) // count]
-        radius = 283 - (i + 0.5) * width
-        color = track.app.tint
-        ring(
-            p,
-            c,
-            radius,
-            QColor(mix("#080812", color, 0.43 + 0.12 * (i % 3))),
-            max(0.8, width),
-        )
-        if width > 1.5:
-            ring(p, c, radius + width * 0.32, alpha(color, 205), min(2, width * 0.2))
-            ring(p, c, radius - width * 0.44, QColor("#0d0c14"), min(2.2, width * 0.18))
-    for j in range(108):
-        ring(p, c, 104 + j * 1.7, alpha("#030307", 138 if j % 4 else 202), 0.84)
-    for radius in (94, 97, 100, 286, 288):
-        ring(p, c, radius, alpha("#ffffff", 44), 0.8)
+    # Adjacent visits below pixel resolution share a single painted line.
+    start = 0
+    for i, track in enumerate(tracks):
+        end = edges[i + 1]
+        width = 177 * (end - start)
+        if width * side / 736 < 0.5 and i + 1 < len(tracks):
+            continue
+        radius = 283 - (start + end) * 88.5
+        start = end
+        tint = lit_tint(track.app.tint)
+        ring(p, c, radius, QColor(mix("#100d19", tint, 0.83)), width + 0.2)
+        if width > 1.4:
+            ring(p, c, radius + width * 0.5 - 0.25, alpha("#f6ecd7", 147), 0.5)
+            ring(p, c, radius - width * 0.5 + 0.4, alpha("#080812", 209), 0.88)
+    for j in range(78):
+        ring(p, c, 105 + j * 2.28, alpha("#05040e", 85), 0.87)
+    for radius in (96, 100, 286, 289, 296):
+        ring(p, c, radius, alpha("#e3dcf1", 97), 0.7)
     gloss = QConicalGradient(c, 32)
     for half in (0, 0.5):
         for at, opacity in [
@@ -93,8 +91,7 @@ def artwork(size, ratio, tracks):
     return pic
 
 
-def draw_record(p, c, r, pic, angle, position, tint, petal_width, preview):
-    p.save()
+def draw_surface(p, c, r, pic):
     # Blit the stationary lighting at its native scale before rotating fine details.
     side = round(2 * r * 736 / 600 * pic.devicePixelRatio())
     half = side / pic.devicePixelRatio() / 2
@@ -107,9 +104,18 @@ def draw_record(p, c, r, pic, angle, position, tint, petal_width, preview):
             pic,
             QRectF(pic.rect()),
         )
+
+
+def draw_record(p, c, r, pic, angle, position, tint, petal_width, preview):
+    p.save()
+    draw_surface(p, c, r, pic)
+    tint = lit_tint(tint)
     p.translate(c)
     p.scale(r / 300, r / 300)
     center = QPointF()
+    unplayed = 177 * (1 - position)
+    if unplayed > 0:
+        ring(p, center, 106 + unplayed / 2, alpha("#090812", 70), unplayed)
     p.save()
     p.rotate(angle)
     # Sparse curved index marks catch the light as the disc moves.

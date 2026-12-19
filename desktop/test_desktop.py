@@ -16,12 +16,13 @@ from preferences import Preferences
 from settings_panel import recording_details
 from history import period, History, AppColors
 from replay import Replay, tracks
-from timeline import Times
+from glass import Pane, area, partition
+from timeline import Times, clock_marks
 from main import Window, TABS, VIEWS
 from connections import ports, layout
 from bloom import Bloom
 from sky import NightSky
-from views import split_tiles, ridge, share
+from views import Mosaic, split_tiles, ridge, share
 from motion import Changeover, Selector, Metric
 from theme import DEFAULT, contrast, detect, font, ink, tomllib
 
@@ -97,22 +98,306 @@ class DesktopTests(TestCase):
         player.hide()
         self.assertFalse(player.clock.isActive())
 
-    def test_stream_retargeting(self):
-        h = self.focus_report(1737460800, [0, 120, 60], [120, 0, 60], [600, 600, 600])
-        timeline = Times()
-        timeline.display(h, None)
+    def test_panes_preserve_duration_and_fill_the_window(self):
+        frame = [(0, 0), (820, 0), (820, 430), (0, 430)]
+        for edges in ([0, 1], [0, 0.001, 0.99, 1], [i / 256 for i in range(257)]):
+            polygons = list(partition(edges, frame))
+            self.assertEqual(len(polygons), len(edges) - 1)
+            self.assertEqual(polygons, list(partition(edges, frame)))
+            total = sum(area(poly) for poly in polygons)
+            self.assertAlmostEqual(total, 820 * 430, places=5)
+            for i, poly in enumerate(polygons):
+                self.assertAlmostEqual(area(poly) / total, edges[i + 1] - edges[i], places=6)
+                pane = Pane(poly)
+                self.assertTrue(pane.path.contains(pane.center))
+
+    def test_replay_artwork_scrubbing_and_reduced_motion(self):
+        h = self.focus_report(100, [30, 0, 70], [0, 500, 0], [600, 600, 600])
+        h.visits = [(0, 100, 130), (1, 700, 1200), (0, 1300, 1370)]
+        player = Replay()
+        self.addCleanup(player.close)
+        player.motion(True)
+        player.resize(940, 540)
+        player.display(h, None)
+        player.show()
+        player.grab()
+        self.assertTrue(player.transport.buttons["Random"].isVisible())
+        for i, t in enumerate(player.queue):
+            player.jump(i, 0.5)
+            frac = (sum(t.seconds for t in player.queue[:i]) + t.seconds / 2) / 600
+            self.assertAlmostEqual(player.position, frac)
+            dx = (283 - 177 * frac) * player.r / 300
+            self.assertEqual(player.groove(player.center + QPointF(dx, 0)), i)
+        self.assertFalse(player.clock.isActive())
+        self.assertEqual(len(player.bands(8)[0][1]), 9)
+        player.resize(336, 390)
+        player.grab()
+        self.assertLess(player.center.y() + player.r, player.panel.top())
+
+    def test_glass_encodes_app_and_interval_areas(self):
+        h = self.focus_report(100, [30, 0, 70], [0, 500, 0], [600, 600, 600])
+        mosaic = Mosaic()
+        self.addCleanup(mosaic.close)
+        mosaic.resize(640, 380)
+        mosaic.motion(True)
+        mosaic.display(h, None)
+        mosaic.show()
+        mosaic.set_style("Stained Glass")
+        mosaic.grab()
+        self.assertFalse(mosaic.changeover.isVisible())
+        self.assertEqual(mosaic.reflection.state(), QVariantAnimation.State.Stopped)
+        total = mosaic.width() * mosaic.height()
+        self.assertEqual(set(mosaic.regions[0].pieces), {0, 2})
+        self.assertEqual(set(mosaic.regions[1].pieces), {1})
+        for app in mosaic.groups:
+            region = mosaic.regions[app.index]
+            for index, piece in region.pieces.items():
+                mass = area([(pt.x(), pt.y()) for pt in piece.points])
+                self.assertAlmostEqual(mass / total, app.amounts[index] / h.total, places=6)
+                self.assertTrue(region.path.contains(piece.center))
+        self.assertEqual(len(mosaic.bands(8)[0][1]), 9)
+        selected = []
+        mosaic.pick.connect(selected.append)
+        for width, height in [(640, 380), (336, 390)]:
+            mosaic.resize(width, height)
+            mosaic.grab()
+            pane = mosaic.regions[0].pieces[2]
+            sx, sy = mosaic.arrange_glass()
+            point = QPointF(sx * pane.center.x(), sy * pane.center.y()).toPoint()
+            QTest.mouseMove(mosaic, point)
+            self.assertEqual(mosaic.hover, 0)
+            self.assertEqual(mosaic.fragment, 2)
+            self.assertIn("1m", mosaic.description(h.by_id[0]))
+            QTest.mouseClick(mosaic, Qt.MouseButton.LeftButton, pos=point)
+            other = mosaic.regions[1].center
+            point = QPointF(sx * other.x(), sy * other.y()).toPoint()
+            QTest.mouseMove(mosaic, point)
+            self.assertEqual(mosaic.fragment, 1)
+            QTest.mouseClick(mosaic, Qt.MouseButton.LeftButton, pos=point)
+            for x in (8, width - 8):
+                for y in (8, height - 8):
+                    self.assertIsNotNone(mosaic.target(QPointF(x, y)))
+        self.assertEqual(selected, [0, 1, 0, 1])
+
+    def test_mosaic_layout_transition_and_timeline(self):
+        w = self.viewer()
+        self.assertFalse(w.mosaic_selector.isVisible())
+        w.choose_view("Mosaic")
+        w.finish_motion()
+        mosaic = w.mosaic
+        self.assertEqual(mosaic.layout_name, "Tiles")
+        self.assertIsNone(mosaic.regions)
+        self.assertTrue(w.mosaic_selector.isVisible())
+        w.mosaic_buttons["Stained Glass"].click()
+        self.assertEqual(w.preferences.read()["mosaic_style"], "Stained Glass")
+        self.assertEqual(len(mosaic.changeover.shapes), 2)
+        mosaic.changeover.run.setCurrentTime(240)
+        self.assertFalse(mosaic.grab().isNull())
+        w.mosaic_buttons["Tiles"].click()
+        self.assertTrue(mosaic.changeover.isVisible())
+        self.assertFalse(mosaic.changeover.shapes)
+        w.change_motion(True)
+        self.assertFalse(mosaic.changeover.isVisible())
+        w.pick(1)
+        w.mosaic_buttons["Stained Glass"].click()
+        self.assertEqual(w.picked.index, 1)
+        self.assertEqual(mosaic.picked, w.picked)
+        w.grab()
+        w.inspect(0)
+        self.assertEqual(mosaic.bin, 0)
+        self.assertFalse(mosaic.grab().isNull())
+        w.inspect(-1)
+        self.assertIsNone(mosaic.bin)
+        piece = mosaic.regions[1].pieces[0]
+        sx, sy = mosaic.arrange_glass()
+        point = QPointF(sx * piece.center.x(), sy * piece.center.y()).toPoint()
+        QTest.mouseMove(mosaic, point)
+        self.assertEqual(w.times.cursor, 0)
+        QTest.mouseClick(mosaic, Qt.MouseButton.LeftButton, pos=point)
+        self.assertIsNone(w.picked)
+        w.change_motion(False)
+        w.choose_view("Replay")
+        self.assertEqual(len(w.transition.shapes), 2)
+        self.assertFalse(w.mosaic_selector.isVisible())
+        w.finish_motion()
+        w.choose_view("Mosaic")
+        self.assertEqual(len(w.transition.shapes), 2)
+        self.assertEqual(mosaic.layout_name, "Stained Glass")
+        w.discard_reports()
+        self.assertEqual(w.mosaic.layout_name, "Stained Glass")
+        self.assertIsNone(w.mosaic.regions)
+        self.assertIsNone(w.mosaic.window_art)
+
+    def test_replay_pacing_and_steady_moments(self):
+        h = self.focus_report(100, [1, 0, 210, 0], [0, 60, 0, 90], [600] * 4)
+        h.visits = [(0, 100, 101), (1, 700, 760), (0, 1300, 1510), (1, 1900, 1990)]
+        player = Replay()
+        self.addCleanup(player.close)
+        player.resize(960, 560)
+        player.display(h, None)
+        player.show()
+        player.grab()
+        self.assertEqual(player.queue[0].length, 4)
+        self.assertAlmostEqual(player.queue[1].length, 8, delta=0.1)
+        self.assertGreater(player.queue[2].length, 11)
+        self.assertEqual(player.queue[2].time_spent, "3m 30s")
+        self.assertEqual(player.highlights, [2, 3])
+        bounds = player.controls["moment2"][0]
+        player.jump(1, 0.5)
+        player.grab()
+        self.assertEqual(player.controls["moment2"][0], bounds)
+        position = player.position
+        player.set_rate(0.5)
+        self.assertEqual(player.position, position)
+        player.last = 100
+        with patch("replay.monotonic", return_value=100.06):
+            player.tick()
+        self.assertAlmostEqual(player.elapsed, player.track.length / 2 + 0.03)
+        player.set_rate(2)
+        with patch("replay.monotonic", return_value=100.12):
+            player.tick()
+        self.assertAlmostEqual(player.elapsed, player.track.length / 2 + 0.15)
+        QTest.mouseClick(player, Qt.MouseButton.LeftButton, pos=bounds.center().toPoint())
+        self.assertEqual(player.index, 2)
+        self.assertIn("longest", player.description(None))
+        player.motion(True)
+        player.grab()
+        self.assertTrue(player.speed.isHidden())
+        self.assertFalse(player.clock.isActive())
+        player.display(h, h.by_id[0], False)
+        self.assertEqual(player.highlights, [1, 0])
+        self.assertEqual(player.track.start, 1300)
+
+    def test_long_visits_and_direct_returns(self):
+        h = self.focus_report(100, [32], [300], [600])
+        h.visits = [(0, 100, 131), (1, 131, 431), (0, 431, 432)]
+        player = Replay()
+        self.addCleanup(player.close)
+        player.motion(True)
+        player.display(h, None)
+        player.jump(2)
+        self.assertIn("Back to 0 after 5m in 1", player.description(None))
+        h.presentation = True
+        self.assertNotIn("Back to", player.description(None))
+        h.visits = [(0, 100, 1000), (1, 1000, 2800), (0, 2800, 6400)]
+        lengths = [t.length for t in tracks(h, None)]
+        self.assertLess(lengths[0], lengths[1])
+        self.assertLess(lengths[1], lengths[2])
+
+    def test_shared_controls(self):
+        w = self.viewer()
+        player = w.player
+        player.jump(1, 0.34)
+        self.assertTrue(player.playing)
+        player.transport.buttons["Play"].click()
+        self.assertFalse(player.playing)
+        for name in ("Night Sky", "Bloom", "Replay"):
+            w.choose_view(name)
+            w.finish_motion()
+            w.grab()
+            buttons = w.graph.transport.buttons
+            self.assertTrue(buttons["Play"].isVisible())
+            self.assertFalse(w.graph.playing)
+            buttons["Back"].click()
+            self.assertEqual(w.times.head_tint, w.graph.active_tint)
+            buttons["Play"].click()
+            self.assertTrue(w.graph.playing)
+            buttons["Play"].click()
+            buttons["Next"].click()
+            self.assertFalse(w.graph.playing)
+
+    def test_clock_distinguishes_gaps_idle_and_focus(self):
+        h = self.focus_report(100, [450, 0, 0, 150], [150, 0, 0, 150], [600, 0, 600, 600])
+        t = Times()
+        self.addCleanup(t.close)
+        t.resize(840, 64)
+        t.display(h, None)
+        self.assertEqual(t.readout(1), "Untracked")
+        self.assertEqual(t.readout(2), "No focus")
+        self.assertEqual(t.tick_color(0, None), h.by_id[0].tint)
+        self.assertEqual(t.tick_color(0, 1), h.by_id[1].tint)
+        self.assertEqual(t.tick_color(1, None), ink.guide)
+        self.assertEqual(t.tick_color(2, None), ink.muted)
+        self.assertFalse(t.grab().isNull())
+
+    def test_clock_marks_and_presentation(self):
+        start = int(datetime(2026, 12, 17).timestamp())
+        h = self.focus_report(start, [600] * 144, [0] * 144, [600] * 144)
+        t = Times()
+        self.addCleanup(t.close)
+        t.display(h, None)
+        marks = list(clock_marks(h, 7, 1008))
+        self.assertEqual([word for _, word in marks], [f"{i:02}:00" for i in range(0, 24, 2)])
+        self.assertEqual(marks[1][0], 84)
         self.assertEqual(
-            [sum(column) for column in zip(*timeline.heights().values())], [1, 1, 1]
+            [label for _, label in clock_marks(h, 1076 / 144, 1076)],
+            [label for _, label in marks],
         )
-        timeline.display(h, h.apps[0], True)
-        timeline.grow.setCurrentTime(125)
-        before = timeline.heights()
-        timeline.display(h, None, True)
-        self.assertEqual(before, timeline.heights())
-        timeline.grow.setCurrentTime(timeline.grow.duration())
-        self.assertFalse(timeline.prior)
-        self.assertFalse(timeline.grab().isNull())
-        timeline.settle()
+        h.presentation = True
+        self.assertEqual(list(clock_marks(h, 7, 1008)), [])
+
+    def test_clock_ticks_are_separate_even_with_uninterrupted_activity(self):
+        h = self.focus_report(100, [600] * 5, [0] * 5, [600] * 5)
+        t = Times()
+        self.addCleanup(t.close)
+        t.resize(500, 64)
+        for presentation in (False, True):
+            h.presentation = presentation
+            t.display(h, None)
+            image = t.grab().toImage()
+            scale = image.devicePixelRatio()
+            def pixel(x):
+                return image.pixelColor(round(x * scale), round(21 * scale))
+            for x in (50, 150, 250, 350, 450):
+                self.assertNotEqual(pixel(x), pixel(x - 10))
+                self.assertEqual(pixel(x - 10), pixel(x + 10))
+
+    def test_long_recording_gap_keeps_the_full_clock(self):
+        start = int(datetime(2026, 12, 17).timestamp())
+        focus = [600] * 6 + [0] * 102 + [600] * 36
+        h = self.focus_report(start, focus, [0] * 144, focus)
+        t = Times()
+        self.addCleanup(t.close)
+        t.resize(720, 87)
+        t.seekable = True
+        t.display(h, None)
+        t.grab()
+        self.assertEqual([i for i, bar in enumerate(t.bars) if not bar[0]], list(range(6, 108)))
+        positions = []
+        t.seek.connect(positions.append)
+        for hour in (1, 12, 18, 21):
+            point = QPointF(hour * 30, 30).toPoint()
+            QTest.mouseClick(t, Qt.MouseButton.LeftButton, pos=point)
+        self.assertEqual(positions, [6, 72, 108, 126])
+
+    def test_timeline_readout_stays_under_pointer_during_replay(self):
+        w = self.viewer()
+        QTest.keyClick(w, Qt.Key.Key_T)
+        w.resize(600, 610)
+        w.finish_motion()
+        QTest.qWait(30)
+        point = w.times.mapTo(w, QPointF(130, 20).toPoint())
+        QTest.mouseMove(w.windowHandle(), point)
+        self.assertEqual(w.times.inspected, 0)
+        caption = w.caption.text()
+        self.assertIn("total", caption)
+        w.player.jump(1)
+        self.assertEqual(w.caption.text(), caption)
+        QTest.mouseMove(w.windowHandle(), QPointF(20, 12).toPoint())
+        self.assertIsNone(w.times.inspected)
+        self.assertNotEqual(w.caption.text(), caption)
+
+    def test_clock_retargets_selection_and_clears_hover(self):
+        h = self.focus_report(1737460800, [0, 120, 60], [120, 0, 60], [600, 600, 600])
+        t = Times()
+        self.addCleanup(t.close)
+        t.display(h, None)
+        t.highlight(1, False)
+        t.display(h, h.by_id[0])
+        self.assertIsNone(t.spot)
+        self.assertEqual(t.readout(0), "No focus")
+        t.display(h, None)
+        self.assertEqual([bar[0] for bar in t.bars], [120, 120, 120])
 
     def test_each_view_morphs_and_can_be_interrupted(self):
         with TemporaryDirectory() as directory:
@@ -203,6 +488,9 @@ class DesktopTests(TestCase):
                     self.assertIsNone(overlay.growth)
             w.choose_view("Replay")
             w.transition.finish()
+            # Rendering the preceding transitions can advance playback.
+            # Start before the first petal for the single-step assertion.
+            w.player.jump(0)
             w.choose_view("Bloom")
             QTest.keyClick(w, Qt.Key.Key_Right)
             self.assertEqual(w.graph.shown, 1)
@@ -210,6 +498,8 @@ class DesktopTests(TestCase):
             self.assertEqual(w.graph.shown, 1)
             w.transition.finish()
             self.assertFalse(w.graph.clock.isActive())
+            w.timeline_button.click()
+            QTest.qWait(20)
             right = QPointF(w.times.width() * 0.9, 20).toPoint()
             left = QPointF(w.times.width() * 0.08, 20).toPoint()
             QTest.mousePress(w.times, Qt.MouseButton.LeftButton, pos=right)
@@ -504,10 +794,12 @@ class DesktopTests(TestCase):
         self.assertEqual(bloom.shown, 2)
         self.assertFalse(bloom.grab().isNull())
         bloom.toggle()
+        self.assertFalse(bloom.clock.isActive())
         elapsed = bloom.elapsed
         bloom.tick()
         self.assertEqual(elapsed, bloom.elapsed)
         bloom.toggle()
+        self.assertTrue(bloom.clock.isActive())
         self.assertEqual(elapsed, bloom.elapsed)
         bloom.motion(True)
         self.assertFalse(bloom.clock.isActive())
@@ -704,6 +996,11 @@ class DesktopTests(TestCase):
             self.assertTrue(Preferences(path, VIEWS).save("zen_sites", True))
             self.assertEqual(prefs.read(), {"view": "Bloom", "zen_sites": True})
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            path.write_text('{"version":1,"replay_style":"Stained Glass"}')
+            self.assertEqual(prefs.read(), {"mosaic_style": "Stained Glass"})
+            self.assertFalse(prefs.save("mosaic_style", "unknown"))
+            self.assertTrue(prefs.save("mosaic_style", "Stained Glass"))
+            self.assertEqual(prefs.read()["mosaic_style"], "Stained Glass")
             self.assertFalse(prefs.save("database", "example"))
             self.assertFalse(prefs.save("view", "unknown"))
             path.write_text("{")
@@ -1253,6 +1550,106 @@ class DesktopTests(TestCase):
         w.back()
         self.wait_for_report(w)
         self.assertEqual(w.lens, "Week")
+
+    def wait_for_shelf(self, w):
+        self.wait_for_report(w)
+        clock = QElapsedTimer()
+        clock.start()
+        while (w.days.pending or w.days.request.running) and clock.elapsed() < 5000:
+            QTest.qWait(10)
+        self.assertFalse(w.days.pending or w.days.request.running)
+        w.finish_motion()
+        return [b for b in w.shelf.buttons if b.isVisible()]
+
+    def test_shelf_periods_navigation_and_cache(self):
+        w = self.viewer()
+        w.resize(1130, 780)
+        for lens, span in (("Day", 1), ("Week", 7), ("Month", 30), ("Year", 365)):
+            with self.subTest(lens=lens):
+                w.choose(lens)
+                buttons = self.wait_for_shelf(w)
+                self.assertFalse(w.times.isVisible())
+                self.assertEqual([b.delta for b in buttons], [-4, -3, -2, -1, 0])
+                for b in buttons:
+                    self.assertEqual((b.first, b.last), period(lens, b.delta, w.anchor))
+                    self.assertEqual((b.last - b.first).days + 1, span)
+                    self.assertIsNotNone(w.days.get(b.last, span))
+                    self.assertFalse(b.pic.isNull())
+                target = buttons[2].last
+                QTest.mouseClick(buttons[2], Qt.MouseButton.LeftButton)
+                self.assertIsNone(w.reader)
+                self.assertEqual(w.offset, -2)
+                self.assertEqual(w.lens, lens)
+                buttons = self.wait_for_shelf(w)
+                self.assertEqual(buttons[2].last, target)
+                self.assertEqual(buttons[2].delta, 0)
+                self.assertEqual(buttons[-1].last, w.anchor)
+
+    def test_shelf_skips_empty_and_uses_correct_range(self):
+        w = self.viewer()
+        day = w.args.date
+        raw = w.days.get(day)
+        w.days.cancel()
+        empty = dict(tracker="unknown", background_audio=0, apps=[], switches=[], bins=[])
+        for delta in (-3, -2, -1, 1, 2):
+            data = json.dumps(empty).encode() if delta == -1 else raw
+            w.days.put(day + timedelta(days=delta), data)
+        self.assertIsNone(w.days.get(day, 7))
+        w.days.schedule(-1)
+        buttons = self.wait_for_shelf(w)
+        self.assertEqual([b.delta for b in buttons], [-3, -2, 0, 1, 2])
+        w.resize(360, 660)
+        QTest.qWait(15)
+        self.assertEqual([b.delta for b in buttons if b.isVisible()], [-2, 0, 1])
+        w.move_period(-1)
+        self.assertFalse(w.content.isVisible())
+        nearby = self.wait_for_shelf(w)
+        self.assertTrue(nearby)
+        self.assertTrue(all(b.delta for b in nearby))
+        next(b for b in nearby if b.delta == 1).click()
+        self.assertEqual(w.history.total, 600)
+
+    def test_shelf_art_timeline_and_privacy(self):
+        w = self.viewer()
+        w.change_motion(True)
+        buttons = self.wait_for_shelf(w)
+        active = next(b for b in buttons if not b.delta)
+        images = []
+        for name in (*VIEWS, "Stained Glass"):
+            if name == "Stained Glass":
+                w.choose_view("Mosaic")
+                w.choose_mosaic_style(name)
+            else:
+                w.choose_view(name)
+            self.assertFalse(w.shelf.change.isVisible())
+            self.assertFalse(active.pic.isNull())
+            pic = active.pic.toImage()
+            self.assertNotIn(pic, images)
+            images.append(pic)
+        w.choose_view("Replay")
+        w.player.jump(1, 0.5)
+        before = w.times.head
+        self.assertIsNotNone(before)
+        QTest.mouseClick(active, Qt.MouseButton.LeftButton)
+        self.assertTrue(w.shelf.isVisible())
+        self.assertFalse(w.times.isVisible())
+        self.assertFalse(w.timeline_button.isChecked())
+        w.timeline_button.click()
+        self.assertTrue(w.times.isVisible())
+        self.assertFalse(w.shelf.isVisible())
+        self.assertEqual(w.times.head, before)
+        QTest.keyClick(w, Qt.Key.Key_T)
+        self.assertTrue(w.shelf.isVisible())
+        w.change_motion(False)
+        w.choose_view("Bloom")
+        self.assertTrue(w.shelf.change.isVisible())
+        w.toggle_presentation()
+        self.wait_for_report(w)
+        self.assertFalse(w.shelf.isVisible() or w.timeline_button.isVisible())
+        self.assertFalse(w.shelf.items or w.shelf.pictures or w.days.neighbors)
+        self.assertIsNone(w.shelf.change.before)
+        self.assertTrue(all(not b.toolTip() and not b.accessibleName() for b in buttons))
+        self.assertTrue(w.times.isVisible())
 
     def test_cache_prefetch_invalidation_and_limits(self):
         w = self.viewer()

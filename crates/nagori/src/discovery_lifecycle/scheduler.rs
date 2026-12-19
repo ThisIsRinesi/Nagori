@@ -470,11 +470,7 @@ pub async fn run(
                             .arg(store)
                             .args([
                                 "--kind",
-                                if matches!(request.kind, crate::narration::Kind::Chapter) {
-                                    "chapter"
-                                } else {
-                                    "discovery"
-                                },
+                                "discovery",
                                 "--id",
                                 request.target.as_str(),
                                 "--revision",

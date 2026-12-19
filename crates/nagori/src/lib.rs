@@ -32,6 +32,4 @@ pub mod multitasking;
 
 pub mod settings;
 
-pub mod seasons;
-
 pub mod narration;

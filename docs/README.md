@@ -2,7 +2,6 @@
 
 - [Using Nagori](USAGE.md) covers recording, report semantics, navigation and privacy.
 - [Release plan](reviews/roadmap.md) outlines the milestones and acceptance checks.
-- [Digital Seasons proposal](reviews/digital-seasons.md) maps the 0.6.0 experience to the existing evidence and chapter code.
 - [Project review and feature backlog](reviews/2026-12-17-project.md) records the pre-release findings and proposed priorities.
 - [0.5.0 release verification](reviews/2026-12-17-release.md) records fixes, upgrade tests and live playback checks.
 - [Navigation and motion measurements](reviews/2026-12-16-navigation.md) compares 0.3.1 and 0.4.0 offscreen.

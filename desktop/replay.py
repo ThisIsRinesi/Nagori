@@ -3,20 +3,22 @@
 from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime
-from math import hypot, sin, sqrt, tau
+from itertools import accumulate
+from math import hypot, sqrt, tau
 from zlib import crc32
 import random
 import re
 from time import monotonic
 
 from PySide6.QtCore import Qt, QTimer, QPointF, QRectF, Signal
-from PySide6.QtGui import QPainter, QColor, QPen, QIcon, QPainterPath
-from PySide6.QtWidgets import QWidget
+from PySide6.QtGui import QPainter, QColor, QIcon
+from PySide6.QtWidgets import QMenu, QPushButton, QWidget
 
 from history import App, duration
 from theme import ink, font, MONO, mix, alpha
 from record import artwork, draw_record, circle, vector
-from motion import FrameClock, smooth, tween
+from transport import Transport
+from motion import HOVER_MS, FrameClock, smooth, tween
 
 
 def draw_badge(icons, p, app, rect):
@@ -64,7 +66,30 @@ class Track:
 
     @property
     def length(self):
-        return min(7, 1.55 + 0.19 * sqrt(self.seconds))
+        # Give even a glance time to register. A longer stay always lasts
+        # longer, with a diminishing cost for each additional minute.
+        return 3.4 + 0.6 * sqrt(self.seconds)
+
+    @property
+    def time_spent(self):
+        if 60 <= self.seconds < 3600:
+            minutes, seconds = divmod(self.seconds, 60)
+            return f"{minutes}m {seconds:02}s" if seconds else f"{minutes}m"
+        return duration(self.seconds)
+
+
+def index_visits(queue, picked):
+    """Keep a few real moments in place while the record plays."""
+    visits = {}
+    longest = {}
+    for i, track in enumerate(queue):
+        key = track.app.index
+        visits.setdefault(key, []).append(i)
+        if key not in longest or track.seconds > queue[longest[key]].seconds:
+            longest[key] = i
+    candidates = range(len(queue)) if picked else longest.values()
+    highlights = sorted(candidates, key=lambda i: -queue[i].seconds)[:3]
+    return visits, highlights
 
 
 def tracks(h, picked):
@@ -106,7 +131,7 @@ def position_at(history, bin_starts, track, fraction):
 
 def locate(history, queue, starts, position):
     position = max(0, min(history.high - history.low, position))
-    # The ribbon uses equal-width bins even on short local dates.
+    # The clock uses equal-width bins even on short local dates.
     i = min(history.high - 1, int(position) + history.low)
     b = history.bins[i]
     stamp = b["start"] + (b["end"] - b["start"]) * (position + history.low - i)
@@ -143,14 +168,35 @@ class Replay(QWidget):
         self.settled.timeout.connect(self.settle_size)
         self.clock.timeout.connect(self.tick)
         self.blend = 1
-        self.turn = 0
+        self.rate = 1.0
+        self.speed = QPushButton("1×  ⌄", self)
+        self.speed.setAccessibleName("Replay speed")
+        self.speed.setToolTip("Replay speed")
+        self.speed.setFont(font(13, 600))
+        self.speed.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.speed.clicked.connect(self.speed_menu)
+        self.speed.hide()
         self.arrival = tween(self, 560, lambda _: self.update())
-        self.focus = tween(self, 165, lambda _: self.update())
+        self.focus = tween(self, HOVER_MS, lambda _: self.update())
         self.previous_hover = None
-        self.press = tween(self, 220, lambda _: self.update())
-        self.pressed = None
+        self.transport = Transport(self, compact=False)
         self.drag = None
         self.preview_index = None
+
+    def speed_menu(self):
+        menu = QMenu(self)
+        for rate in (0.5, 1.0, 2.0):
+            option = menu.addAction(f"{rate:g}×")
+            option.setCheckable(True)
+            option.setChecked(rate == self.rate)
+            option.triggered.connect(lambda checked, value=rate: self.set_rate(value))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(self.speed.mapToGlobal(self.speed.rect().bottomLeft()))
+
+    def set_rate(self, rate):
+        self.rate = rate
+        self.speed.setText(f"{rate:g}×  ⌄")
+        self.speed.setAccessibleName(f"Replay speed, {rate:g} times")
 
     @property
     def track(self):
@@ -158,7 +204,8 @@ class Replay(QWidget):
 
     @property
     def position(self):
-        return (self.index + self.elapsed / self.track.length) / len(self.queue)
+        a, b = self.edges[self.index : self.index + 2]
+        return a + (b - a) * self.elapsed / self.track.length
 
     def display(self, h, picked, reset=True):
         same_range = (
@@ -176,11 +223,13 @@ class Replay(QWidget):
         self.by_id = h.by_id
         self.groups = h.groups(picked)
         self.arrival.stop()
-        self.press.stop()
         self.focus.stop()
         if reset and not self.reduced:
             self.arrival.start()
         self.queue = tracks(h, picked)
+        self.visits, self.highlights = index_visits(self.queue, picked)
+        seconds = list(accumulate((t.seconds for t in self.queue), initial=0))
+        self.edges = [n / seconds[-1] for n in seconds]
         self.starts = [t.start for t in self.queue]
         self.bin_starts = [b["start"] for b in h.bins]
         self.index = (
@@ -196,7 +245,9 @@ class Replay(QWidget):
                 )
         self.elapsed = min(self.elapsed, self.track.length)
         self.disc = None
+        self.preview_index = None
         self.blend = 1
+        self.unsetCursor()
         self.hover = self.drag = None
         self.icons.clear()
         self.arrange()
@@ -213,7 +264,6 @@ class Replay(QWidget):
         if reduced:
             self.playing = False
             self.arrival.stop()
-            self.press.stop()
             self.focus.stop()
             self.blend = 1
         self.sync_clock()
@@ -237,7 +287,6 @@ class Replay(QWidget):
 
     def hideEvent(self, event):
         self.arrival.stop()
-        self.press.stop()
         self.focus.stop()
         self.drag = None
         self.clock.stop()
@@ -247,16 +296,19 @@ class Replay(QWidget):
         dt = min(0.08, now - self.last)
         self.last = now
         if self.playing:
-            self.elapsed += dt
-            self.turn += dt
-            self.angle = (self.angle + dt * 32) % 360
+            self.elapsed += dt * self.rate
+            self.angle = (self.angle + dt * 19) % 360
             if self.elapsed >= self.track.length:
                 self.change(1)
-        self.blend = min(1, self.blend + dt / 0.37)
+        self.blend = min(1, self.blend + dt / 0.68)
         if self.blend == 1 and not self.playing:
             self.clock.stop()
         self.tell_time()
         self.update()
+
+    @property
+    def active_tint(self):
+        return self.track.app.tint
 
     def tell_time(self):
         self.playhead.emit(position_at(
@@ -264,6 +316,7 @@ class Replay(QWidget):
         ))
 
     def jump(self, index, at=0):
+        self.previous_index = self.index
         self.from_pos = self.needle()
         self.last_tint = self.track.app.tint
         self.last_width = self.track.petal_width
@@ -313,13 +366,28 @@ class Replay(QWidget):
                 + "    ·    "
                 + duration(visit.seconds)
             )
+        if self.hover == "Play" and self.reduced:
+            return "Next moment    P"
         if self.hover == "Play" and not self.reduced:
             return "Pause    P" if self.playing else "Play    P"
         if self.hover in self.controls:
             return self.controls[self.hover][2]
         if self.picked:
-            return "Playing " + self.picked.name + "   ·   Escape for all apps"
-        return "Drag across the record   ·   R for a random moment"
+            return "Following " + self.picked.name + "   ·   Escape for all apps"
+        if not self.history.visits or self.history.presentation:
+            return "Wider grooves mean more time   ·   Drag from the outside in"
+        here = self.track
+        visits = self.visits[here.app.index]
+        if len(visits) == 1:
+            return f"The only recorded visit to {here.app.name} that day"
+        if self.index == visits[0]:
+            return f"The first of {len(visits)} visits to {here.app.name} that day"
+        if self.index in self.highlights:
+            return f"The longest of {len(visits)} visits to {here.app.name} that day"
+        previous = self.queue[self.index - 1]
+        if previous.end == here.start and previous.app.index != here.app.index:
+            return f"Back to {here.app.name} after {previous.time_spent} in {previous.app.name}"
+        return f"Visit {bisect_right(visits, self.index)} of {len(visits)} to {here.app.name}"
 
     def settle_size(self):
         self.disc = None
@@ -334,16 +402,16 @@ class Replay(QWidget):
         w, h = self.width(), self.height()
         self.side = w >= 650
         if self.side:
-            self.r = min(w * 0.258, h * 0.443)
+            self.r = min(w * 0.258, h * 0.45)
             width = min(430, w * 0.39)
             gap = min(w * 0.085, 105)
             left = (w - 2 * self.r - width - gap) / 2
             self.center = QPointF(left + self.r, h * 0.5)
             self.panel = QRectF(left + 2 * self.r + gap, 0, width, h)
         else:
-            self.r = min(w * 0.425, (h - 191) * 0.455)
-            self.center = QPointF(w * 0.49, self.r * 1.08)
-            top = 2.17 * self.r + 7
+            self.r = min(w * 0.425, max(0, h - 196) * 0.455)
+            self.center = QPointF(w * 0.5, self.r * 1.08)
+            top = 2.17 * self.r + 8
             width = min(390, w - 12)
             self.panel = QRectF((w - width) / 2, top, width, h - top)
 
@@ -366,7 +434,7 @@ class Replay(QWidget):
         )
         return min(
             len(self.queue) - 1,
-            max(0, int((283 - 300 * distance) / 177 * len(self.queue))),
+            max(0, bisect_right(self.edges, (283 - 300 * distance) / 177) - 1),
         )
 
     def scrub(self, pos):
@@ -404,7 +472,15 @@ class Replay(QWidget):
             self.setCursor(
                 Qt.CursorShape.PointingHandCursor if key else Qt.CursorShape.ArrowCursor
             )
-            self.preview.emit(None)
+            app = self.queue[at].app if at is not None else None
+            if key == "Follow":
+                app = self.track.app
+            elif key and key.startswith("moment"):
+                app = self.queue[int(key[6:])].app
+            key = app.index if app else None
+            if app and all(group.index != key for group in self.groups):
+                key = -1
+            self.preview.emit(key)
             self.update()
 
     def leaveEvent(self, event):
@@ -421,11 +497,9 @@ class Replay(QWidget):
         if key in ("Groove", "Progress"):
             self.drag = self.hover = key
             self.scrub(pos)
+        elif key == "Play":
+            self.toggle()
         elif key in self.controls:
-            if not self.reduced:
-                self.pressed = key
-                self.press.stop()
-                self.press.start()
             self.controls[key][1]()
 
     def mouseReleaseEvent(self, event):
@@ -435,7 +509,6 @@ class Replay(QWidget):
             self.mouseMoveEvent(event)
 
     def bands(self, steps):
-        # Peel the visible colours off the record as concentric arcs.
         result = {}
         spacing = self.r * 0.59 / len(self.groups)
         for j, app in enumerate(self.groups):
@@ -465,8 +538,6 @@ class Replay(QWidget):
             else mix(self.last_tint, t.app.tint, smooth(self.blend))
         )
         ratio = self.devicePixelRatioF()
-        if self.disc is None or self.disc.devicePixelRatio() != ratio:
-            self.disc = artwork(self.r * 2, ratio, self.queue)
         intro = (
             self.arrival.currentValue()
             if self.arrival.state() == self.arrival.State.Running
@@ -478,6 +549,9 @@ class Replay(QWidget):
             p.translate(self.center)
             p.scale(0.9 + 0.1 * intro, 0.9 + 0.1 * intro)
             p.translate(-self.center)
+        preview = self.preview_index if self.hover == "Groove" else None
+        if self.disc is None or self.disc.devicePixelRatio() != ratio:
+            self.disc = artwork(self.r * 2, ratio, self.queue, self.edges)
         draw_record(
             p,
             self.center,
@@ -488,24 +562,17 @@ class Replay(QWidget):
             tint,
             t.petal_width
             if self.blend == 1
-            else self.last_width
-            + (t.petal_width - self.last_width) * smooth(self.blend),
-            (self.preview_index + 0.5) / len(self.queue)
-            if self.hover == "Groove" and self.preview_index is not None
-            else None,
+            else self.last_width + (t.petal_width - self.last_width) * smooth(self.blend),
+            (self.edges[preview] + self.edges[preview + 1]) / 2
+            if preview is not None else None,
         )
         p.restore()
         if intro < 1:
             p.setOpacity(intro)
             p.translate(16 * (1 - intro) if self.side else 0, 9 * (1 - intro))
-        self.controls = {
-            "Groove": (
-                QRectF(),
-                None,
-                "Outer edge to centre   ·   Click a groove to seek",
-            )
-        }
+        self.controls = {}
         self.paint_player(p, t, tint)
+        p.end()
 
     def paint_player(self, p, t, tint):
         panel = self.panel
@@ -513,7 +580,9 @@ class Replay(QWidget):
         room = panel.height()
         large = self.side and room >= 370
         base = 238 if large else 186
-        rows = min(3, len(self.queue) - 1, max(0, int((room - base - 42) / 41)))
+        rows = min(len(self.highlights), max(0, int((room - base - 42) / 41)))
+        if len(self.queue) < 2:
+            rows = 0
         y = panel.top() + (room - base - (rows * 41 + 35 if rows else 0)) / 2
         x = panel.x()
         center = panel.center().x()
@@ -542,18 +611,18 @@ class Replay(QWidget):
         )
         if not exact:
             mode = "HIGHLIGHTS" if not self.picked else "APPEARANCES"
-        for i in range(4):
-            h = 5 + (1 + sin(9 * self.turn + 2 * i)) * 5
-            p.fillRect(QRectF(x + i * 4, y + 10 - h / 2, 2, h), QColor(tint))
-        write(QRectF(x + 24, y, w - 125, 20), mode, 11, tint, 600, True)
+        # The track changes in place. Keep the controls and the surrounding
+        # day still, including when the next title is much longer.
+        circle(p, QPointF(x + 4, y + 10), 3.5, QColor(tint))
+        write(QRectF(x + 17, y, w - 160, 20), mode, 11, tint, 600, True)
+        self.speed.setGeometry(round(x + w - 68), round(y - 6), 68, 32)
+        if self.speed.isHidden() != self.reduced:
+            self.speed.setVisible(not self.reduced)
+        right = x + w - (0 if self.reduced else 75)
         write(
-            QRectF(x + w - 109, y, 109, 20),
+            QRectF(right - 106, y, 106, 20),
             f"{self.index + 1:02} / {len(self.queue):02}",
-            11,
-            ink.muted,
-            500,
-            True,
-            True,
+            11, ink.muted, 500, True, True,
         )
         title = QRectF(x, y + 25, w, 62 if large else 44)
         self.controls["Follow"] = (
@@ -562,47 +631,47 @@ class Replay(QWidget):
             "All apps" if self.picked else "Follow " + t.app.name + " only",
         )
         badge = 45 if large else 34
-        p.save()
-        if self.blend < 1:
-            u = smooth(self.blend)
-            p.translate(0, 9 * (1 - u))
-            p.setOpacity(0.32 + 0.68 * u)
-        draw_badge(
-            self.icons,
-            p,
-            t.app,
-            QRectF(x, title.center().y() - badge / 2, badge, badge),
-        )
-        size = min(43 if large else 30, int(w / 8))
-        while size > 18:
-            p.setFont(font(size, 650))
-            if p.fontMetrics().horizontalAdvance(t.app.name) < w - badge - 12:
-                break
-            size -= 1
-        write(title.adjusted(badge + 11, 0, 0, 0), t.app.name, size, ink.text, 650)
-        p.restore()
-        stamp = datetime.fromtimestamp(t.start)
-        if self.history.presentation:
-            when = f"Visit {self.index + 1}" if exact else "Highlight"
-        elif exact:
-            when = (
-                stamp.strftime("%H:%M:%S")
-                + " – "
-                + datetime.fromtimestamp(t.end).strftime("%H:%M:%S")
-            )
-        else:
-            when = self.history.tick(t.index, True)
+        if self.emphasis("Follow"):
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(alpha(tint, round(24 * self.emphasis("Follow"))))
+            p.drawRoundedRect(title.adjusted(-6, 0, 6, 0), 9, 9)
         y = title.bottom() + 3
-        write(QRectF(x, y, w - 72, 22), when, 13, ink.secondary, 500, True)
-        write(
-            QRectF(x + w - 78, y, 78, 22),
-            duration(t.seconds),
-            13,
-            ink.muted,
-            500,
-            True,
-            True,
-        )
+
+        def sleeve(index, opacity):
+            visit = self.queue[index]
+            p.save()
+            p.setOpacity(p.opacity() * opacity)
+            draw_badge(
+                self.icons, p, visit.app,
+                QRectF(x, title.center().y() - badge / 2, badge, badge),
+            )
+            size = min(43 if large else 30, int(w / 8))
+            while size > 18:
+                p.setFont(font(size, 650))
+                if p.fontMetrics().horizontalAdvance(visit.app.name) < w - badge - 12:
+                    break
+                size -= 1
+            write(title.adjusted(badge + 11, 0, 0, 0), visit.app.name, size, ink.text, 650)
+            if self.history.presentation:
+                when = f"Visit {index + 1}" if exact else "Highlight"
+            elif exact:
+                when = visit.stamp(self.history) + " – " + datetime.fromtimestamp(
+                    visit.end
+                ).strftime("%H:%M:%S")
+            else:
+                when = self.history.tick(visit.index, True)
+            write(QRectF(x, y, w - 92, 22), when, 13, ink.secondary, 500, True)
+            write(
+                QRectF(x + w - 90, y, 90, 22), visit.time_spent,
+                14, ink.text, 600, True, True,
+            )
+            p.restore()
+
+        if self.blend < 1 and self.previous_index != self.index:
+            sleeve(self.previous_index, 1 - smooth(self.blend / 0.62))
+            sleeve(self.index, smooth((self.blend - 0.26) / 0.74))
+        else:
+            sleeve(self.index, 1)
         y += 44 if large else 35
         self.controls["Progress"] = (
             QRectF(x, y - 9, w, 21),
@@ -612,119 +681,39 @@ class Replay(QWidget):
         p.fillRect(QRectF(x, y, w, 3), QColor(ink.line))
         pos = self.elapsed / t.length * w
         p.fillRect(QRectF(x, y, pos, 3), QColor(tint))
-        circle(p, QPointF(x + pos, y + 1.5), 4.5, QColor(tint))
+        point = QPointF(x + pos, y + 1.5)
+        circle(p, point, 7 + 2 * self.emphasis("Progress"), alpha(tint, 46))
+        circle(p, point, 4.5, QColor(tint))
         y += 54 if large else 42
         gap = min(70, w / 4.4)
-        self.button(
-            p,
-            "Random",
-            QPointF(center - 1.5 * gap, y),
-            self.surprise,
-            "Random moment    R",
-            tint,
-        )
-        self.button(
-            p,
-            "Back",
-            QPointF(center - 0.5 * gap, y),
-            lambda: self.change(-1),
-            "Previous    ←",
-            tint,
-        )
-        self.button(
-            p,
-            "Play",
-            QPointF(center + 0.5 * gap, y),
-            self.toggle,
-            "Next moment"
-            if self.reduced
-            else ("Pause    P" if self.playing else "Play    P"),
-            tint,
-        )
-        self.button(
-            p,
-            "Next",
-            QPointF(center + 1.5 * gap, y),
-            lambda: self.change(1),
-            "Next    →",
-            tint,
-        )
+        self.transport.place(center, y, gap, tint)
         if rows:
             y += 53
-            write(QRectF(x, y, w, 20), "UP NEXT", 11, ink.muted, 600, True)
+            heading = "MOMENTS TO REVISIT" if rows > 1 else "A MOMENT TO REVISIT"
+            write(QRectF(x, y, w, 20), heading, 11, ink.muted, 600, True)
             y += 23
-            for j in range(1, rows + 1):
-                other = self.queue[(self.index + j) % len(self.queue)]
-                key = f"queue{j}"
+            for index in sorted(self.highlights[:rows]):
+                other = self.queue[index]
+                key = f"moment{index}"
                 box = QRectF(x, y, w, 40)
                 self.controls[key] = (
                     box,
-                    lambda k=j: self.change(k),
-                    "Skip to " + other.app.name,
+                    lambda i=index: self.jump(i),
+                    "Revisit " + other.app.name + "   ·   " + other.time_spent,
                 )
-                strength = self.emphasis(key)
+                strength = max(self.emphasis(key), 0.6 if self.index == index else 0)
                 if strength:
                     p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(alpha(other.app.tint, round(strength * 24)))
+                    p.setBrush(alpha(other.app.tint, round(strength * 28)))
                     p.drawRoundedRect(box.adjusted(-6, 1, 6, -1), 7, 7)
-                p.save()
-                if self.blend < 1:
-                    u = smooth(self.blend)
-                    p.translate(0, 11 * (1 - u))
-                    p.setOpacity(0.4 + 0.6 * u)
-                draw_badge(self.icons, p, other.app, QRectF(x + 1, y + 10, 20, 20))
-                write(box.adjusted(32, 0, -86, 0), other.app.name, 15, ink.secondary)
-                at = "" if self.history.presentation else datetime.fromtimestamp(other.start).strftime(
-                    "%H:%M:%S"
-                    if exact
-                    else "%a %Hh"
-                    if self.history.lens == "Week"
-                    else "%b %-d"
-                )
-                write(box, at, 12, ink.muted, 500, True, True)
-                p.restore()
+                if self.history.presentation:
+                    at = f"#{index + 1}"
+                else:
+                    at = datetime.fromtimestamp(other.start).strftime(
+                        "%H:%M" if exact else "%a %Hh" if self.history.lens == "Week" else "%b %-d"
+                    )
+                write(box.adjusted(0, 0, 60 - w, 0), at, 12, ink.muted, 500, True)
+                draw_badge(self.icons, p, other.app, QRectF(x + 63, y + 10, 20, 20))
+                write(box.adjusted(93, 0, -78, 0), other.app.name, 14, ink.secondary)
+                write(box, other.time_spent, 12, ink.muted, 500, True, True)
                 y += 41
-
-    def button(self, p, key, point, fn, tip, tint):
-        play = key == "Play"
-        self.controls[key] = (QRectF(point.x() - 25, point.y() - 25, 50, 50), fn, tip)
-        p.save()
-        p.translate(point)
-        hot = self.emphasis(key)
-        bounce = (
-            sin(self.press.currentValue() * tau / 2)
-            if self.pressed == key and self.press.state() == self.press.State.Running
-            else 0
-        )
-        scale = 1 + 0.07 * hot - 0.13 * bounce
-        p.scale(scale, scale)
-        if play:
-            if hot:
-                circle(p, QPointF(), 31, alpha(tint, round(40 * hot)))
-            circle(p, QPointF(), 26, QColor(tint))
-        elif hot:
-            circle(p, QPointF(), 20, alpha(ink.text, round(24 * hot)))
-        color = QColor(ink.base if play else ink.text)
-        p.setPen(QPen(color, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        if key == "Random":
-            p.rotate(-19 + 16 * hot + 48 * bounce)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(QRectF(-9, -9, 18, 18), 4, 4)
-            for i in (-4, 0, 4):
-                circle(p, QPointF(i, i), 1.5, color)
-        elif play and self.playing:
-            for dx in (-5, 2):
-                p.fillRect(QRectF(dx, -8, 3.5, 16), color)
-        else:
-            if key == "Back":
-                p.rotate(180)
-            if play:
-                p.scale(1.24, 1.24)
-            triangle = QPainterPath(QPointF(-5, -7))
-            triangle.lineTo(6, 0)
-            triangle.lineTo(-5, 7)
-            triangle.closeSubpath()
-            p.fillPath(triangle, color)
-            if not play:
-                p.drawLine(7, -7, 7, 7)
-        p.restore()

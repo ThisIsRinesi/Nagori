@@ -1,4 +1,4 @@
-//! Explicit, separate discovery/chapter repository. No default path, activity
+//! Explicit, separate discovery repository. No default path, activity
 //! connection, service or implicit reconciliation. The CLI adapter is separate.
 mod backup;
 mod model;

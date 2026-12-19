@@ -7,13 +7,14 @@ from time import monotonic
 from zlib import crc32
 
 from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QRadialGradient
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 
 from history import duration
 from motion import FrameClock, smooth
 from replay import locate, moments, position_at
-from theme import ink, font, alpha, mix
+from theme import ink, font, alpha, mix, glow
 from views import Diagram
+from transport import Transport
 
 
 def rows(n, aspect):
@@ -24,16 +25,6 @@ def rows(n, aspect):
     for i in range(extra):
         result[i // 2 if i % 2 == 0 else -1 - i // 2] += 1
     return result
-
-
-def glow(p, at, radius, tint, power):
-    light = QRadialGradient(at, radius)
-    light.setColorAt(0, alpha(tint, power))
-    light.setColorAt(0.36, alpha(tint, power // 3))
-    light.setColorAt(1, alpha(tint, 0))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(light)
-    p.drawEllipse(at, radius, radius)
 
 
 def flare(p, at, size, tint):
@@ -61,6 +52,7 @@ class NightSky(Diagram):
         self.settled = QTimer(self, interval=100, singleShot=True)
         self.settled.timeout.connect(self.settle_size)
         self.clock.timeout.connect(self.tick)
+        self.transport = Transport(self)
         self.field = None
         self.bin = self.star = None
         self.intro.setDuration(850)
@@ -102,6 +94,10 @@ class NightSky(Diagram):
         return position_at(
             self.history, self.bin_starts, self.queue[self.index], self.fraction
         )
+
+    @property
+    def active_tint(self):
+        return self.queue[self.index].app.tint
 
     def tell_time(self):
         self.playhead.emit(self.position())
@@ -190,7 +186,7 @@ class NightSky(Diagram):
                 self.settled.start()
 
     def arrange(self):
-        w, h = self.width(), self.height()
+        w, h = self.width(), max(1, self.height() - 46)
         counts = rows(len(self.visible_groups), w / h)
         self.positions = [None] * len(self.events)
         self.cells = {}
@@ -274,7 +270,7 @@ class NightSky(Diagram):
         p = QPainter(self.field)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         rand = Random(17)
-        w, h = self.width(), self.height()
+        w, h = self.width(), self.height() - 46
         for app in self.visible_groups:
             box = self.cells[app.index]
             glow(p, box.center(), max(box.width(), box.height()) * 0.61, app.tint, 28)
@@ -310,7 +306,7 @@ class NightSky(Diagram):
                 p.setBrush(alpha(tint, round(65 + size * 62)))
                 p.drawEllipse(self.positions[j], size, size)
             label = self.hits[app.index]
-            p.setFont(font(12 if label.width() < 180 else 14, 600))
+            p.setFont(font(12 if label.width() < 180 else 15, 600))
             text = p.fontMetrics().elidedText(
                 app.name, Qt.TextElideMode.ElideRight, int(label.width() - 6)
             )
@@ -358,6 +354,9 @@ class NightSky(Diagram):
                 )
         glow(p, at, 26, here.app.tint, 195)
         flare(p, at, 10, ink.text)
+        p.setPen(QPen(alpha(ink.text, 202), 1.4))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(at, 9, 9)
 
     def paintEvent(self, event):
         if not self.history:
@@ -403,7 +402,11 @@ class NightSky(Diagram):
         if self.hover is None and (
             self.bin is None or self.queue[self.index].index == self.bin
         ):
+            p.save()
             self.comet(p)
+            p.restore()
+        self.transport.footer(p, self.active_tint,
+                              f"{self.index + 1:,} / {len(self.queue):,}")
         p.end()
 
     def inspect(self, index):

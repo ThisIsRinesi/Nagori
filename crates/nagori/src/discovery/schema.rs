@@ -1,9 +1,14 @@
 use super::RepositoryError;
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
-pub const SCHEMA_VERSION: i64 = 1;
+// New stores use the smaller schema. Existing v1 stores keep all their
+// tables and write receipts, without running a migration on open.
+pub const SCHEMA_VERSION: i64 = 2;
+pub(super) fn supported(version: i64) -> bool {
+    matches!(version, 1 | SCHEMA_VERSION)
+}
 pub const APPLICATION_ID: i64 = 0x4e474453; // NGDS, deliberately different from telemetry.
-pub(super) const V1: &str = r#"
+pub(super) const V2: &str = r#"
 CREATE TABLE discovery_schema_migrations(version INTEGER PRIMARY KEY,applied_at INTEGER NOT NULL);
 CREATE TABLE discoveries(
  id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),analytical_family TEXT NOT NULL,semantic_signature TEXT NOT NULL,
@@ -33,27 +38,6 @@ CREATE TABLE discovery_user_state(
  version INTEGER NOT NULL DEFAULT 0 CHECK(version>=0 AND typeof(version)='integer'),
  FOREIGN KEY(discovery_id,seen_revision) REFERENCES evidence_revisions(discovery_id,id)
 );
-CREATE TABLE chapters(
- id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),origin TEXT NOT NULL CHECK(origin IN ('user','suggested')),
- user_title TEXT,user_description TEXT,generated_title TEXT,
- original_bounds TEXT CHECK(original_bounds IS NULL OR (json_valid(original_bounds) AND json_type(original_bounds)='object')),
- latest_bounds TEXT CHECK(latest_bounds IS NULL OR (json_valid(latest_bounds) AND json_type(latest_bounds)='object')),
- user_bounds TEXT CHECK(user_bounds IS NULL OR (json_valid(user_bounds) AND json_type(user_bounds)='object')),
- archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),dismissed INTEGER NOT NULL DEFAULT 0 CHECK(dismissed IN (0,1)),
- origin_discovery TEXT REFERENCES discoveries(id),original_revision TEXT,latest_revision TEXT,
- version INTEGER NOT NULL CHECK(version>0 AND typeof(version)='integer'),created_at INTEGER NOT NULL,
- CHECK((origin='user' AND user_title IS NOT NULL AND user_bounds IS NOT NULL AND original_bounds IS NULL AND latest_bounds IS NULL AND origin_discovery IS NULL AND original_revision IS NULL AND latest_revision IS NULL)
- OR (origin='suggested' AND generated_title IS NOT NULL AND original_bounds IS NOT NULL AND latest_bounds IS NOT NULL AND origin_discovery IS NOT NULL AND original_revision IS NOT NULL AND latest_revision IS NOT NULL)),
- FOREIGN KEY(origin_discovery,original_revision) REFERENCES evidence_revisions(discovery_id,id),
- FOREIGN KEY(origin_discovery,latest_revision) REFERENCES evidence_revisions(discovery_id,id)
-);
-CREATE INDEX chapters_status ON chapters(archived,dismissed,id);
-CREATE TABLE chapter_discoveries(
- chapter_id TEXT NOT NULL REFERENCES chapters(id),discovery_id TEXT NOT NULL REFERENCES discoveries(id),revision_id TEXT,
- role TEXT NOT NULL CHECK(role IN ('supporting','nested')),
- PRIMARY KEY(chapter_id,discovery_id,role),FOREIGN KEY(discovery_id,revision_id) REFERENCES evidence_revisions(discovery_id,id)
-);
-CREATE INDEX chapter_discoveries_reverse ON chapter_discoveries(discovery_id,chapter_id);
 CREATE TABLE write_requests(
  sequence INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),operation_json TEXT NOT NULL CHECK(json_valid(operation_json)),
  receipt_json TEXT NOT NULL CHECK(json_valid(receipt_json)),created_at INTEGER NOT NULL
@@ -67,8 +51,6 @@ CREATE TRIGGER subjects_no_replace BEFORE INSERT ON discovery_subjects
 CREATE TRIGGER discovery_no_replace BEFORE INSERT ON discoveries
  WHEN EXISTS(SELECT 1 FROM discoveries WHERE id=NEW.id OR (analytical_family=NEW.analytical_family AND semantic_signature=NEW.semantic_signature))
  BEGIN SELECT RAISE(ABORT,'immutable discovery identity');END;
-CREATE TRIGGER chapter_no_replace BEFORE INSERT ON chapters WHEN EXISTS(SELECT 1 FROM chapters WHERE id=NEW.id)
- BEGIN SELECT RAISE(ABORT,'chapter identity already exists');END;
 CREATE TRIGGER user_state_no_replace BEFORE INSERT ON discovery_user_state WHEN EXISTS(SELECT 1 FROM discovery_user_state WHERE discovery_id=NEW.discovery_id)
  BEGIN SELECT RAISE(ABORT,'user state already exists');END;
 CREATE TRIGGER requests_no_replace BEFORE INSERT ON write_requests
@@ -84,11 +66,6 @@ CREATE TRIGGER discovery_identity_immutable BEFORE UPDATE ON discoveries
 CREATE TRIGGER discovery_revision_forward BEFORE UPDATE ON discoveries
  WHEN NEW.version!=OLD.version+1 OR NEW.current_revision IS OLD.current_revision
  BEGIN SELECT RAISE(ABORT,'revision must advance');END;
-CREATE TRIGGER chapter_origin_immutable BEFORE UPDATE ON chapters
- WHEN NEW.id IS NOT OLD.id OR NEW.origin IS NOT OLD.origin OR NEW.original_bounds IS NOT OLD.original_bounds OR NEW.origin_discovery IS NOT OLD.origin_discovery OR NEW.original_revision IS NOT OLD.original_revision OR NEW.created_at IS NOT OLD.created_at
- BEGIN SELECT RAISE(ABORT,'immutable chapter origin');END;
-CREATE TRIGGER chapter_edit_version BEFORE UPDATE ON chapters WHEN NEW.version!=OLD.version+1
- BEGIN SELECT RAISE(ABORT,'chapter version must advance');END;
 CREATE TRIGGER user_state_version BEFORE UPDATE ON discovery_user_state WHEN NEW.version!=OLD.version+1
  BEGIN SELECT RAISE(ABORT,'user state version must advance');END;
 CREATE TRIGGER requests_no_update BEFORE UPDATE ON write_requests BEGIN SELECT RAISE(ABORT,'immutable request');END;
@@ -111,24 +88,16 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
     let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
     ensure!(app == APPLICATION_ID, RepositoryError::ForeignStore);
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(
-        version == SCHEMA_VERSION,
-        RepositoryError::IncompatibleSchema
-    );
+    ensure!(supported(version), RepositoryError::IncompatibleSchema);
     let versions = conn
         .prepare("SELECT version FROM discovery_schema_migrations ORDER BY version")?
         .query_map([], |r| r.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    ensure!(
-        versions == [SCHEMA_VERSION],
-        RepositoryError::IncompatibleSchema
-    );
+    ensure!(versions == [version], RepositoryError::IncompatibleSchema);
     for sql in [
         "SELECT id,analytical_family,semantic_signature,subjects_json,state,current_revision,version,created_at FROM discoveries LIMIT 0",
         "SELECT id,discovery_id,sequence,state,evidence_json,created_at FROM evidence_revisions LIMIT 0",
         "SELECT discovery_id,seen_revision,hidden,dismissed,version FROM discovery_user_state LIMIT 0",
-        "SELECT id,origin,user_title,user_description,generated_title,original_bounds,latest_bounds,user_bounds,archived,dismissed,origin_discovery,original_revision,latest_revision,version,created_at FROM chapters LIMIT 0",
-        "SELECT chapter_id,discovery_id,revision_id,role FROM chapter_discoveries LIMIT 0",
         "SELECT sequence,id,operation_json,receipt_json,created_at FROM write_requests LIMIT 0",
         "SELECT discovery_id,position,kind,activity_key,role FROM discovery_subjects LIMIT 0",
     ] {
@@ -138,7 +107,6 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
         "revisions_no_replace",
         "subjects_no_replace",
         "discovery_no_replace",
-        "chapter_no_replace",
         "user_state_no_replace",
         "requests_no_replace",
         "revisions_no_update",
@@ -147,8 +115,6 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
         "subjects_no_delete",
         "discovery_identity_immutable",
         "discovery_revision_forward",
-        "chapter_origin_immutable",
-        "chapter_edit_version",
         "user_state_version",
         "requests_no_update",
         "requests_no_delete",

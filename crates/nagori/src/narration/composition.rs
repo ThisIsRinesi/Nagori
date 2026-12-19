@@ -30,20 +30,14 @@ pub(super) fn frames(
     family: &str,
     names: &[String],
     measures: &Value,
-    chapter: bool,
     tentative: bool,
 ) -> Option<Vec<String>> {
     // No synthesized relationship roles, missing baselines or zero substitutions.
     let [name] = names else {
         return None;
     };
-    let prefix = if chapter {
-        "One supporting observation: "
-    } else {
-        ""
-    };
     let caution = if tentative { "An early signal: " } else { "" };
-    let wrap = |text: String| format!("{prefix}{caution}{text}");
+    let wrap = |text: String| format!("{caution}{text}");
     if family == "frequent-interest"
         && let Some(r) = measures.get("recurrence")
     {
@@ -123,15 +117,15 @@ mod tests {
         let m = measurements(s.as_object().unwrap());
         assert!(!m.to_string().contains("SECRET"));
         assert_eq!(m["recurrence"]["minimum_focus_seconds"], 300);
-        for text in frames("frequent-interest", &["Krita".into()], &m, false, false).unwrap() {
+        for text in frames("frequent-interest", &["Krita".into()], &m, false).unwrap() {
             assert!(
                 text.contains("Krita") && text.contains("10 of 14") && text.contains("4 of 14")
             );
             assert!(!text.contains("motivat"));
             assert!(text.contains("at least five minutes of recorded focus"));
         }
-        for text in frames("growing-interest", &["Krita".into()], &m, true, true).unwrap() {
-            assert!(text.starts_with("One supporting observation: An early signal:"));
+        for text in frames("growing-interest", &["Krita".into()], &m, true).unwrap() {
+            assert!(text.starts_with("An early signal:"));
             assert!(text.contains("8%") && text.contains("22%") && text.contains("recorded focus"));
         }
     }
@@ -145,7 +139,7 @@ mod tests {
             json!({"before":0.3,"after":0.2,"unit":"share"}),
             json!({"before":0.2,"after":0.20001,"unit":"share"}),
         ] {
-            assert!(frames("growing-interest", &name, &m, false, false).is_none());
+            assert!(frames("growing-interest", &name, &m, false).is_none());
         }
         let s = json!({"measurements":{"baseline_active_days":15,"baseline_days":14,"recent_active_days":10,"recent_days":14}});
         assert!(
@@ -153,8 +147,8 @@ mod tests {
                 .get("recurrence")
                 .is_none()
         );
-        assert!(frames("directed-handoff", &name, &json!({}), false, false).is_none());
-        assert!(frames("growing-interest", &[], &json!({}), false, false).is_none());
+        assert!(frames("directed-handoff", &name, &json!({}), false).is_none());
+        assert!(frames("growing-interest", &[], &json!({}), false).is_none());
         assert_eq!(percent(0.1), "10%");
         assert_eq!(percent(1.0), "100%");
         assert_eq!(percent(0.1234), "12.3%");

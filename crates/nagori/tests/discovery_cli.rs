@@ -38,30 +38,42 @@ fn success(store: &Path, args: &[&str]) -> Value {
     assert_eq!(value["status"], "ok");
     value["data"].clone()
 }
-fn create_args(entity: &str, req: &str) -> Vec<String> {
-    [
-        "chapter",
-        "create",
-        "--id",
-        entity,
-        "--request-id",
-        req,
-        "--title",
-        "Synthetic chapter",
-        "--from",
-        "2026-01-01",
-        "--through",
-        "2026-01-14",
-        "--timezone",
-        "UTC",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect()
+fn seed_discovery(store: &Path) {
+    let mut writer = Writer::open_existing(store).unwrap();
+    writer
+        .apply(&WriteRequest {
+            id: Id::try_from(id(101)).unwrap(),
+            operation: Operation::CreateDiscovery {
+                discovery: NewDiscovery {
+                    id: Id::try_from(id(1)).unwrap(),
+                    analytical_family: "fixture".into(),
+                    semantic_signature: "fixture-editor".into(),
+                    subjects: vec![Subject {
+                        activity: ActivityRef {
+                            kind: ActivityKind::App,
+                            key: "fixture-editor".into(),
+                        },
+                        role: SubjectRole::Subject,
+                    }],
+                },
+            },
+        })
+        .unwrap();
 }
-fn create(store: &Path, entity: usize, req: usize) -> Value {
-    let args = create_args(&id(entity), &id(req));
-    success(store, &args.iter().map(String::as_str).collect::<Vec<_>>())
+fn state_args(request: usize, version: usize) -> Vec<String> {
+    vec![
+        "user-state".into(),
+        "--id".into(),
+        id(1),
+        "--request-id".into(),
+        id(request),
+        "--expected-version".into(),
+        version.to_string(),
+        "--hidden".into(),
+        "true".into(),
+        "--dismissed".into(),
+        "false".into(),
+    ]
 }
 fn entries(dir: &Path) -> Vec<std::ffi::OsString> {
     let mut names: Vec<_> = fs::read_dir(dir)
@@ -72,112 +84,13 @@ fn entries(dir: &Path) -> Vec<std::ffi::OsString> {
     names
 }
 #[test]
-fn chapter_lifecycle_overlaps_retries_and_conflicts() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = dir.path().join("discovery.db");
-    let activity = dir.path().join("must-not-open-activity.db");
-    drop(
-        nagori::storage::Storage::open(Some(&activity), &nagori::config::Config::default())
-            .unwrap(),
-    );
-    let activity_before = fs::read(&activity).unwrap();
-    let cfg = dir.path().join("must-not-read.toml");
-    fs::write(&cfg, "this is intentionally invalid TOML").unwrap();
-    success(&store, &["init"]);
-    create(&store, 1, 101);
-    create(&store, 2, 102);
-    assert_eq!(
-        success(&store, &["chapter", "list"])["chapters"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
-    assert_eq!(create(&store, 1, 101)["receipt"]["replayed"], true);
-    fn edit<'a>(action: &'a str, req: &'a str, version: &'a str) -> Vec<&'a str> {
-        vec![
-            "chapter",
-            action,
-            "--id",
-            "00000000000000000000000000000001",
-            "--request-id",
-            req,
-            "--expected-version",
-            version,
-        ]
-    }
-    let mut rename = edit("rename", "00000000000000000000000000000067", "1");
-    rename.extend(["--title", "User title"]);
-    success(&store, &rename);
-    assert_eq!(success(&store, &rename)["receipt"]["replayed"], true);
-    let (_, conflict) = call(
-        &store,
-        &[
-            "chapter",
-            "rename",
-            "--id",
-            &id(1),
-            "--request-id",
-            &id(104),
-            "--expected-version",
-            "1",
-            "--title",
-            "stale",
-        ],
-    );
-    assert_eq!(conflict["error"]["code"], "conflict");
-    let mut bounds = edit("bounds", "00000000000000000000000000000068", "2");
-    bounds.extend(["--from", "2026-01-02", "--through", "2026-01-20"]);
-    success(&store, &bounds);
-    success(
-        &store,
-        &edit("archive", "00000000000000000000000000000069", "3"),
-    );
-    assert_eq!(
-        success(&store, &["chapter", "get", "--id", &id(1)])["chapter"]["archived"],
-        true
-    );
-    success(
-        &store,
-        &edit("restore", "0000000000000000000000000000006a", "4"),
-    );
-    let c = success(&store, &["chapter", "get", "--id", &id(1)])["chapter"].clone();
-    assert_eq!(c["id"], id(1));
-    assert_eq!(c["version"], 5);
-    assert_eq!(c["archived"], false);
-    assert_eq!(c["user_title"], "User title");
-    assert_eq!(c["user_bounds"]["through"], "2026-01-20");
-    let (_, changed) = call(
-        &store,
-        &[
-            "chapter",
-            "rename",
-            "--id",
-            &id(1),
-            "--request-id",
-            &id(103),
-            "--expected-version",
-            "1",
-            "--title",
-            "different",
-        ],
-    );
-    assert_eq!(changed["error"]["code"], "idempotency_conflict");
-    assert_eq!(fs::read(&activity).unwrap(), activity_before);
-    assert_eq!(
-        fs::read(&cfg).unwrap(),
-        b"this is intentionally invalid TOML"
-    );
-    assert!(!dir.path().join("data").exists());
-}
-#[test]
 fn reads_never_create_files_or_migrate_and_wrong_stores_are_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("d.db");
     for args in [
         vec!["status"],
-        vec!["chapter", "list"],
-        vec!["chapter", "get", "--id", "00000000000000000000000000000001"],
+        vec!["browse"],
+        vec!["history", "--id", "00000000000000000000000000000001"],
     ] {
         assert!(!call(&store, &args).0.status.success());
         assert!(entries(dir.path()).is_empty());
@@ -189,12 +102,12 @@ fn reads_never_create_files_or_migrate_and_wrong_stores_are_unchanged() {
     assert!(!orphan.exists());
     assert_eq!(fs::read(&orphan_wal).unwrap(), b"unrelated sidecar");
     success(&store, &["init"]);
-    create(&store, 1, 101);
+    seed_discovery(&store);
     let names = entries(dir.path());
     let before = fs::read(&store).unwrap();
     success(&store, &["status"]);
-    success(&store, &["chapter", "list"]);
-    success(&store, &["chapter", "get", "--id", &id(1)]);
+    success(&store, &["browse"]);
+    success(&store, &["history", "--id", &id(1)]);
     assert_eq!(entries(dir.path()), names);
     assert_eq!(fs::read(&store).unwrap(), before);
     // Missing WAL sidecars must cause refusal rather than implicit initialization.
@@ -215,14 +128,17 @@ fn reads_never_create_files_or_migrate_and_wrong_stores_are_unchanged() {
         vec!["status"],
         vec!["init"],
         vec![
-            "chapter",
-            "archive",
+            "user-state",
             "--id",
             "00000000000000000000000000000001",
             "--request-id",
             "00000000000000000000000000000002",
             "--expected-version",
-            "1",
+            "0",
+            "--hidden",
+            "true",
+            "--dismissed",
+            "false",
         ],
     ] {
         let (out, _) = call(&foreign, &args);
@@ -236,28 +152,14 @@ fn independent_cli_writers_and_duplicate_retries() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("d.db");
     success(&store, &["init"]);
-    create(&store, 1, 101);
-    let args = |req: usize| {
-        vec![
-            "chapter".to_owned(),
-            "rename".into(),
-            "--id".into(),
-            id(1),
-            "--request-id".into(),
-            id(req),
-            "--expected-version".into(),
-            "1".into(),
-            "--title".into(),
-            "Concurrent title".into(),
-        ]
-    };
+    seed_discovery(&store);
     let a = command(&store)
-        .args(args(201))
+        .args(state_args(201, 0))
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let b = command(&store)
-        .args(args(202))
+        .args(state_args(202, 0))
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -270,7 +172,7 @@ fn independent_cli_writers_and_duplicate_retries() {
         loser["error"]["code"].as_str(),
         Some("conflict" | "busy")
     ));
-    let args = create_args(&id(2), &id(203));
+    let args = state_args(203, 1);
     let a = command(&store)
         .args(&args)
         .stdout(Stdio::piped())
@@ -295,11 +197,11 @@ fn busy_timeout_interrupted_cli_and_wal_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("d.db");
     success(&store, &["init"]);
-    create(&store, 1, 101);
+    seed_discovery(&store);
     let _owner = Writer::open_existing(&store).unwrap();
     let lock = Connection::open(&store).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let args = create_args(&id(2), &id(102));
+    let args = state_args(102, 0);
     let start = Instant::now();
     let output = command(&store).args(&args).output().unwrap();
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -320,7 +222,7 @@ fn busy_timeout_interrupted_cli_and_wal_recovery() {
     assert_eq!(success(&store, &args)["receipt"]["replayed"], false);
     assert_eq!(success(&store, &args)["receipt"]["replayed"], true);
     Reader::open(&store).unwrap().verify_integrity().unwrap();
-    let args = create_args(&id(3), &id(103));
+    let args = state_args(103, 1);
     let mut unacknowledged = command(&store)
         .args(&args)
         .stdout(Stdio::piped())
@@ -334,7 +236,7 @@ fn busy_timeout_interrupted_cli_and_wal_recovery() {
     );
 }
 #[test]
-fn invalid_inputs_future_schema_permissions_and_bounded_output() {
+fn invalid_inputs_future_schema_and_permissions() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("d.db");
@@ -342,14 +244,7 @@ fn invalid_inputs_future_schema_permissions_and_bounded_output() {
     let (out, _) = call(
         &store,
         &[
-            "chapter",
-            "create",
-            "--id",
-            &id(1),
-            "--request-id",
-            &id(101),
-            "--title",
-            "bad dates",
+            "findings",
             "--from",
             "2026-02-30",
             "--through",
@@ -357,43 +252,15 @@ fn invalid_inputs_future_schema_permissions_and_bounded_output() {
         ],
     );
     assert!(!out.status.success());
-    assert!(
-        success(&store, &["chapter", "list"])["chapters"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
     assert_eq!(
         command(&store)
-            .args(["chapter", "list", "--limit", "101"])
+            .args(["browse", "--limit", "101"])
             .output()
             .unwrap()
             .status
             .code(),
         Some(2)
     );
-    // Multi-byte titles exercise the actual pretty-JSON byte bound and pagination.
-    let title = "é".repeat(32000);
-    for n in 1..=18 {
-        let mut args = create_args(&id(n), &id(100 + n));
-        args[7] = title.clone();
-        success(&store, &args.iter().map(String::as_str).collect::<Vec<_>>());
-    }
-    let first = success(&store, &["chapter", "list", "--limit", "100"]);
-    let len = first["chapters"].as_array().unwrap().len();
-    assert!((1..18).contains(&len));
-    let next = success(
-        &store,
-        &[
-            "chapter",
-            "list",
-            "--after",
-            first["next_after"].as_str().unwrap(),
-            "--limit",
-            "100",
-        ],
-    );
-    assert_eq!(len + next["chapters"].as_array().unwrap().len(), 18);
     let conn = Connection::open(&store).unwrap();
     conn.execute_batch("PRAGMA user_version=99").unwrap();
     drop(conn);
@@ -403,22 +270,12 @@ fn invalid_inputs_future_schema_permissions_and_bounded_output() {
         "incompatible_schema"
     );
     assert!(
-        !call(
-            &store,
-            &[
-                "chapter",
-                "archive",
-                "--id",
-                &id(1),
-                "--request-id",
-                &id(500),
-                "--expected-version",
-                "1"
-            ]
-        )
-        .0
-        .status
-        .success()
+        !command(&store)
+            .args(state_args(500, 0))
+            .output()
+            .unwrap()
+            .status
+            .success()
     );
     assert_eq!(fs::read(&store).unwrap(), before);
     let locked = dir.path().join("locked");
@@ -613,96 +470,6 @@ fn living_evaluation_concurrent_retry_and_immutable_evidence() {
     assert_eq!(evidence["revision"]["sequence"], 1);
     assert_eq!(before, fs::read(activity).unwrap());
     assert!(!dir.path().join("must-not-open-activity.db").exists());
-}
-
-#[test]
-fn seasons_manual_boundary_description_archive_and_read_safety() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = dir.path().join("discovery.db");
-    let activity = dir.path().join("must-not-open-activity.db");
-    fs::write(&activity, b"activity sentinel, never opened").unwrap();
-    success(&store, &["init"]);
-    create(&store, 1, 101);
-    create(&store, 2, 102);
-    let data = success(&store, &["seasons"]);
-    assert_eq!(data["chapters"].as_array().unwrap().len(), 2);
-    assert_eq!(data["automatic_evaluation"], false);
-    success(
-        &store,
-        &[
-            "chapter",
-            "describe",
-            "--id",
-            &id(1),
-            "--request-id",
-            &id(103),
-            "--expected-version",
-            "1",
-            "--description",
-            "My authored note",
-        ],
-    );
-    assert_eq!(
-        success(&store, &["chapter", "get", "--id", &id(1)])["chapter"]["user_description"],
-        "My authored note"
-    );
-    success(
-        &store,
-        &[
-            "chapter",
-            "archive",
-            "--id",
-            &id(1),
-            "--request-id",
-            &id(104),
-            "--expected-version",
-            "2",
-        ],
-    );
-    success(
-        &store,
-        &[
-            "chapter",
-            "restore",
-            "--id",
-            &id(1),
-            "--request-id",
-            &id(105),
-            "--expected-version",
-            "3",
-        ],
-    );
-    let (out, _) = call(
-        &store,
-        &[
-            "chapter",
-            "accept",
-            "--id",
-            &id(3),
-            "--request-id",
-            &id(106),
-            "--discovery",
-            &id(99),
-            "--revision",
-            &id(100),
-        ],
-    );
-    assert!(!out.status.success());
-    assert_eq!(
-        success(&store, &["seasons"])["chapters"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
-    assert_eq!(
-        fs::read(activity).unwrap(),
-        b"activity sentinel, never opened"
-    );
-    assert!(!dir.path().join("must-not-read.toml").exists());
-    let missing = dir.path().join("missing.db");
-    assert!(!call(&missing, &["seasons"]).0.status.success());
-    assert!(!missing.exists());
 }
 
 #[test]

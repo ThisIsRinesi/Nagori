@@ -12,12 +12,11 @@ from PySide6.QtGui import (
     QColor,
     QPen,
     QLinearGradient,
-    QRadialGradient,
     QPixmap,
 )
 from PySide6.QtWidgets import QWidget
 from motion import FrameClock, tween
-from theme import ink, alpha, mix
+from theme import ink, alpha, mix, glow
 
 
 def point(kind, t, v, wave):
@@ -44,16 +43,6 @@ def point(kind, t, v, wave):
         r = 110 + 14 * v + 16 * sin(12 * a + 0.6 * v)
         return r * cos(a + 0.24 * v), r * sin(a + 0.24 * v)
     return 140 * cos(a), 96 * sin(a + v * 0.83)
-
-
-def light(p, pos, r, tint, opacity):
-    gradient = QRadialGradient(pos, r)
-    gradient.setColorAt(0, alpha(tint, opacity))
-    gradient.setColorAt(0.44, alpha(tint, round(opacity * 0.35)))
-    gradient.setColorAt(1, alpha(tint, 0))
-    p.setBrush(gradient)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.drawEllipse(pos, r, r)
 
 
 def star(p, at, r, tint):
@@ -118,8 +107,8 @@ class Keepsake(QWidget):
         p.translate(230, 188)
         c1, c2, c3 = self.colors
         rng = Random(self.seed)
-        light(p, QPointF(-42, -16), 171, c1, 44)
-        light(p, QPointF(59, 15), 155, c2, 39)
+        glow(p, QPointF(-42, -16), 171, c1, 44)
+        glow(p, QPointF(59, 15), 155, c2, 39)
         for i in range(155):
             x, y = rng.uniform(-200, 200), rng.uniform(-170, 170)
             if x * x + y * y > 186**2:
@@ -156,7 +145,7 @@ class Keepsake(QWidget):
             at = QPointF(*point(kind, 0.03 + 0.93 * v, 0.95, self.wave))
             self.pearls[i] = at
             r = 1.25 + 3.2 * (value / peak) ** 0.5
-            light(p, at, r * 4, c1, 120)
+            glow(p, at, r * 4, c1, 120)
             p.setBrush(QColor(ink.text))
             p.drawEllipse(at, r, r)
             if i == self.story["marker"]:
@@ -191,7 +180,7 @@ class Keepsake(QWidget):
         kind = self.story["kind"]
         if self.highlight in self.pearls:
             at = self.pearls[self.highlight]
-            light(p, at, 24, self.colors[0], 210)
+            glow(p, at, 24, self.colors[0], 210)
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor(ink.text), 1.5))
             p.drawEllipse(at, 11, 11)
@@ -202,7 +191,7 @@ class Keepsake(QWidget):
             at = QPointF(*point(kind, t, v, self.wave))
             opacity = min(1, t * 12, (1 - t) * 12) if kind == "trail" else 1
             p.setOpacity(u * opacity)
-            light(p, at, 25, self.colors[i], 200)
+            glow(p, at, 25, self.colors[i], 200)
             star(p, at, 8 + 2 * sin(now * 3 + i), ink.text)
             for j in range(1, 18):
                 trail = t - j * 0.002 * (-1 if i == 1 and kind != "trail" else 1)

@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QHBoxLayout,
+    QBoxLayout,
     QVBoxLayout,
     QScrollArea,
     QSizePolicy,
@@ -35,7 +36,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
 )
 
-from preferences import Preferences
+from preferences import MOSAIC_STYLES, Preferences
 from settings_panel import SettingsPanel
 from reports import Days
 from calendar_view import Month, DateButton
@@ -50,6 +51,7 @@ from history import (
 )
 from connections import Connections
 from timeline import Times
+from shelf import Shelf, compact_label
 from theme import ink, font, detect, DEFAULT
 from views import Mosaic, Rhythm
 from sky import NightSky
@@ -124,9 +126,14 @@ def symbol(name):
             line.moveTo(8, 4)
             line.cubicTo(10, 14, 17, 11, 17, 19)
             p.drawPath(line)
-        elif name == "Mosaic":
+        elif name in ("Mosaic", "Tiles"):
             for rect in ((3, 4, 9, 16), (15, 4, 6, 6), (15, 13, 6, 7)):
                 p.drawRoundedRect(QRectF(*rect), 1, 1)
+        elif name == "Stained Glass":
+            p.drawRoundedRect(QRectF(3, 3, 18, 18), 2, 2)
+            p.drawLine(16, 3, 8, 21)
+            p.drawLine(3, 8, 11, 14)
+            p.drawLine(13, 10, 21, 14)
         elif name == "Rhythm":
             for i, dy in enumerate((3, 7, 4, 9, 5)):
                 p.drawLine(4 + 4 * i, 12 - dy, 4 + 4 * i, 12 + dy)
@@ -152,6 +159,10 @@ def symbol(name):
                 path.quadTo(start, 2, start + 3, 12)
                 path.quadTo(start, 22, start - 3, 12)
                 p.drawPath(path)
+        elif name == "Timeline":
+            p.drawEllipse(QPointF(12, 12), 9, 9)
+            p.drawLine(12, 6, 12, 12)
+            p.drawLine(12, 12, 16, 14)
         elif name == "Settings":
             for y, x in ((6, 9), (12, 16), (18, 7)):
                 p.drawLine(QPointF(3, y), QPointF(x - 2, y))
@@ -163,7 +174,7 @@ def symbol(name):
                 p.drawLine(QPointF(x, 12), QPointF(24 - x, y))
     p.end()
     icon = QIcon(pix)
-    if name in TABS:
+    if name in TABS or name in MOSAIC_STYLES:
         for mode, state, tone in (
             (QIcon.Mode.Normal, QIcon.State.Off, ink.secondary),
             (QIcon.Mode.Normal, QIcon.State.On, ink.colors[0]),
@@ -275,15 +286,22 @@ class Window(QWidget):
         self.lenses.setFont(font(14, 600))
         self.options = action("Settings", self.menu, True)
         self.options.setToolTip("Settings    Ctrl+,")
-        self.header.addWidget(self.mark)
-        self.header.addWidget(self.brand)
-        self.header.addStretch(1)
+        identity = row()
+        identity.addWidget(self.mark)
+        identity.addWidget(self.brand)
+        identity.addStretch()
+        self.header.addLayout(identity, 1)
         self.header.addWidget(self.prev)
         self.header.addWidget(self.date_text)
         self.header.addWidget(self.next)
-        self.header.addStretch(1)
-        self.header.addWidget(self.lenses)
-        self.header.addWidget(self.options)
+        tools = row()
+        tools.addStretch()
+        tools.addWidget(self.lenses)
+        self.timeline_button = action("Timeline", self.toggle_timeline, True)
+        self.timeline_button.setCheckable(True)
+        tools.addWidget(self.timeline_button)
+        tools.addWidget(self.options)
+        self.header.addLayout(tools, 1)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -325,6 +343,29 @@ class Window(QWidget):
         summary.addWidget(self.scope)
         summary.addWidget(self.total)
         stats.addLayout(summary, 1)
+        self.mosaic_selector = Selector()
+        self.mosaic_selector.setObjectName("views")
+        self.mosaic_selector.setAccessibleName("Mosaic layout")
+        styles = row()
+        styles.setContentsMargins(3, 3, 3, 3)
+        styles.setSpacing(2)
+        self.mosaic_selector.setLayout(styles)
+        self.mosaic_buttons = {}
+        self.mosaic_style = saved.get("mosaic_style", "Tiles")
+        for name in MOSAIC_STYLES:
+            tab = Tab(name, self.mosaic_selector)
+            tab.setIcon(symbol(name))
+            tab.setIconSize(QSize(16, 16))
+            tab.setFont(font(13, 600))
+            tab.setToolTip(name)
+            tab.setCheckable(True)
+            tab.setAutoExclusive(True)
+            tab.setChecked(name == self.mosaic_style)
+            tab.clicked.connect(lambda checked=False, key=name: self.choose_mosaic_style(key))
+            self.mosaic_buttons[name] = tab
+            styles.addWidget(tab)
+        self.mosaic_selector.select(self.mosaic_buttons[self.mosaic_style], False)
+        stats.addWidget(self.mosaic_selector, 0, Qt.AlignmentFlag.AlignCenter)
         counts = QVBoxLayout()
         counts.setSpacing(0)
         self.hint = label("Direct switches", 13, ink.muted, 550)
@@ -336,7 +377,7 @@ class Window(QWidget):
             counts.addWidget(line)
         stats.addLayout(counts, 1)
         stage.addLayout(stats)
-        self.selector = Selector()
+        self.selector = Selector(navigation=True)
         self.selector.setObjectName("views")
         controls = row()
         self.selector.setLayout(controls)
@@ -365,18 +406,21 @@ class Window(QWidget):
         stage.addWidget(self.charts, 1)
         root.insertWidget(1, self.selector, 0, Qt.AlignmentFlag.AlignHCenter)
         body.addWidget(self.stage, 1)
+        body.addSpacing(5)
+        self.context = row()
+        body.addLayout(self.context)
         self.caption = Caption()
         self.caption.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )
-        self.caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.caption.setFixedHeight(32)
-        body.addWidget(self.caption)
-        body.addWidget(self.times)
+        self.context.addWidget(self.caption, 1)
         self.coverage = label("", 12, ink.muted)
-        self.coverage.setWordWrap(True)
-        self.coverage.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        body.addWidget(self.coverage)
+        self.coverage.setTextFormat(Qt.TextFormat.RichText)
+        self.context.addWidget(self.coverage)
+        body.addWidget(self.times)
+        self.shelf = Shelf(self)
+        self.body.addWidget(self.shelf)
+        self.shelf.hide()
         self.popup = QMenu(self)
         self.popup.setStyleSheet("QMenu {menu-scrollable:1;}")
         self.waiting_for_database = False
@@ -393,6 +437,7 @@ class Window(QWidget):
             ("Z", lambda: self.toggle_zen(not self.zen_sites)),
             ("Left", lambda: self.step(-1)),
             ("P", self.toggle_playback),
+            ("T", self.timeline_button.click),
             (
                 "R",
                 lambda: (
@@ -431,6 +476,7 @@ class Window(QWidget):
             access.motionPreferenceChanged.connect(self.system_motion)
             self.system_motion(access.motionPreference())
         self.selector.motion(self.reduced)
+        self.mosaic_selector.motion(self.reduced)
         self.graph.motion(self.reduced)
         self.load()
 
@@ -446,11 +492,17 @@ class Window(QWidget):
         self.selector.select(self.buttons.checkedButton(), False)
         self.times = Times()
         self.player = self.charts.widget(list(VIEWS).index("Replay"))
+        self.mosaic = self.charts.widget(TABS.index("Mosaic"))
+        self.mosaic.set_style(self.mosaic_style)
         for name in PLAYBACK:
-            self.charts.widget(TABS.index(name)).playhead.connect(self.times.follow)
+            self.charts.widget(TABS.index(name)).playhead.connect(self.follow_playback)
         self.times.seek.connect(self.seek)
         self.times.inspect.connect(self.inspect)
         self.times.drill.connect(self.open_day)
+
+    def follow_playback(self, position):
+        if self.sender() == self.graph:
+            self.times.follow(position, self.graph.active_tint)
 
     def discard_reports(self):
         # A chart may retain a previous report in its playback queue, motion
@@ -459,6 +511,7 @@ class Window(QWidget):
         self.content.hide()
         self.album.hide()
         self.album.clear()
+        self.shelf.clear()
         self.history = self.picked = self.moment = None
         self.colors = AppColors()
         self.popup.hide()
@@ -506,6 +559,18 @@ class Window(QWidget):
     def remember(self, key, value):
         if self.preferences:
             self.save_failed = not self.preferences.save(key, value)
+
+    def choose_mosaic_style(self, name):
+        if name == self.mosaic_style or name not in MOSAIC_STYLES:
+            return
+        self.transition.finish()
+        self.mosaic_style = name
+        button = self.mosaic_buttons[name]
+        button.setChecked(True)
+        self.mosaic_selector.select(button, not self.reduced)
+        self.mosaic.set_style(name)
+        self.shelf.refresh()
+        self.remember("mosaic_style", name)
 
     def remember_moment(self):
         if self.history and self.history.total and self.view in PLAYBACK:
@@ -635,6 +700,7 @@ class Window(QWidget):
             self.args.reduce_motion or self.motion_choice or self.system_reduced
         )
         self.selector.motion(self.reduced)
+        self.mosaic_selector.motion(self.reduced)
         self.graph.motion(self.reduced)
         self.album.motion(self.reduced)
         if self.panel.isVisible():
@@ -652,8 +718,11 @@ class Window(QWidget):
     def finish_motion(self):
         self.transition.finish()
         self.period_change.finish()
+        self.mosaic.changeover.finish()
+        self.mosaic_selector.select(self.mosaic_buttons[self.mosaic_style], False)
         self.selector.select(self.buttons.checkedButton(), False)
         self.times.settle()
+        self.shelf.settle()
         self.caption.settle()
         for metric in (self.total, self.count):
             metric.roll.stop()
@@ -679,7 +748,7 @@ class Window(QWidget):
         self.setStyleSheet(stylesheet())
         self.setWindowIcon(symbol("logo"))
         self.mark.setPixmap(symbol("logo").pixmap(32, 32))
-        for b in (self.prev, self.next, self.options, *self.buttons.buttons()):
+        for b in (self.prev, self.next, self.options, self.timeline_button, *self.buttons.buttons(), *self.mosaic_buttons.values()):
             b.setIcon(symbol(b.accessibleName()))
         self.panel.restyle()
         if self.album.stories:
@@ -797,21 +866,52 @@ class Window(QWidget):
         self.adapt()
         super().resizeEvent(event)
 
+    def toggle_timeline(self):
+        if self.presentation or self.view == "Memories":
+            return
+        if not self.reduced and self.content.isVisible():
+            self.period_change.capture()
+        if self.times.inspected is not None:
+            self.times.cursor = self.times.inspected = None
+            self.inspect(-1)
+        self.update_footer()
+        self.period_change.fade(210)
+
+    def update_footer(self):
+        available = self.view != "Memories" and not self.presentation
+        self.timeline_button.setVisible(available)
+        self.timeline_button.setEnabled(available and bool(self.history and self.history.total))
+        expanded = self.timeline_button.isChecked() or self.presentation
+        self.timeline_button.setToolTip("Show shelf    T" if expanded else "Show timeline    T")
+        for widget in (self.caption, self.coverage, self.times):
+            widget.setVisible(expanded)
+        shelf = available and self.history is not None and (not expanded or not self.history.total)
+        if shelf and self.shelf.isHidden():
+            self.shelf.show()
+            self.shelf.refresh()
+        elif not shelf:
+            self.shelf.hide()
+
     def adapt_height(self):
         width = self.width() - 2 * self.body.contentsMargins().left()
         replay = self.view == "Replay"
         immersive = replay or self.view == "Bloom"
+        self.mosaic_selector.setVisible(self.view == "Mosaic")
+        for name, button in self.mosaic_buttons.items():
+            button.setText(name if width >= 540 else "")
         for widget in (self.scope, self.total, self.hint, self.count):
             widget.setVisible(not immersive)
-        self.charts.setMinimumHeight(
-            (378 if width < 660 else 290) if replay else (322 if width < 635 else 310)
-        )
+        if replay:
+            minimum = 366 if width < 660 else 290
+        else:
+            minimum = 294 if width < 635 else 310
+        self.charts.setMinimumHeight(minimum)
 
     def adapt(self):
         w, h = self.width(), self.height()
         pad = max(10, min(42, w // 27)) + max(0, (w - 1380) // 2)
         short = h < 550
-        self.header.setContentsMargins(pad, 5 if short else 12, pad, 5 if short else 15)
+        self.header.setContentsMargins(pad, 5 if short else 12, pad, 3 if short else 7)
         self.brand.setVisible(w >= 640)
         self.mark.setVisible(w >= 405)
         self.body.setContentsMargins(pad, 5 if short or w < 475 else 12, pad, 9)
@@ -821,27 +921,40 @@ class Window(QWidget):
             button = self.buttons.button(i)
             button.setText(name if w >= 810 else "")
             button.setIconSize(QSize(18, 18) if w >= 375 else QSize(16, 16))
-        self.selector.layout().setSpacing(2 if w >= 375 else 0)
-        self.times.setFixedHeight(62 if short or w < 475 else 85)
-        self.caption.setFixedHeight(26 if short or w < 475 else 32)
-        self.date_text.setFont(font(13 if w < 490 else 15, 600))
+        self.selector.layout().setSpacing(8 if w >= 920 else 3 if w >= 375 else 0)
+        compact = w - 2 * pad < 806
+        self.context.setDirection(
+            QBoxLayout.Direction.TopToBottom if compact else QBoxLayout.Direction.LeftToRight
+        )
+        self.context.setSpacing(0 if compact else 22)
+        self.coverage.setWordWrap(compact)
+        align = Qt.AlignmentFlag
+        self.caption.setAlignment(align.AlignCenter if compact else align.AlignLeft | align.AlignVCenter)
+        self.coverage.setAlignment(align.AlignCenter if compact else align.AlignRight | align.AlignVCenter)
+        self.times.setFixedHeight(54 if short or w < 475 else 64)
+        self.shelf.setFixedHeight(84 if w < 475 else 68 if short else 98)
+        self.update_footer()
+        self.caption.setFixedHeight(23 if compact else 32)
+        date_size = 14 if w < 490 else 17 if w < 740 else 20
+        self.date_text.setFont(font(date_size, 550, "Noto Serif"))
         self.date_text.setFixedWidth(
             min(
-                244 if w >= 740 else 191,
+                298 if w >= 740 else 200,
                 max(
                     36,
                     w
                     - 2 * pad
                     - 90
+                    - (34 if not self.timeline_button.isHidden() else 0)
                     - self.lenses.sizeHint().width()
                     - (26 if w < 405 else 66),
                 ),
             )
         )
-        self.total.setFont(font(min(40, max(22, w // 22), 29 if short else 40), 600))
+        self.total.setFont(font(min(32, max(22, w // 25), 26 if short else 32), 600))
         self.count.setFont(self.total.font())
-        self.caption.setFont(font(12 if w < 520 else 14, 550))
-        self.coverage.setFont(font(11 if w < 475 else 12))
+        self.caption.setFont(font(12 if w < 520 else 14, 500))
+        self.coverage.setFont(font(11 if compact else 12))
         self.update_date()
         if self.history and self.graph is self.charts.widget(
             list(VIEWS).index(self.view)
@@ -862,15 +975,15 @@ class Window(QWidget):
             )
             return
         text = date_label(start, end)
+        if start == end and self.width() >= 740 and self.view != "Memories":
+            full = end.strftime("%A, %B %-d, %Y")
+            if self.date_text.fontMetrics().horizontalAdvance(full) <= self.date_text.width():
+                text = full
         self.date_text.setToolTip(
             text + "   ·   Click for calendar or drag to travel   ·   Ctrl+G"
         )
-        if self.width() < 465:
-            text = (
-                end.strftime("%b %-d")
-                if start == end
-                else f"{start:%b %-d} – {end:%b %-d}"
-            )
+        if self.width() < 540:
+            text = compact_label(start, end, self.width() < 370)
         if self.view == "Memories":
             text = "Through " + text
             self.date_text.setToolTip(
@@ -887,7 +1000,6 @@ class Window(QWidget):
     def browse_dates(self):
         if self.presentation:
             return
-        self.days.cancel()
         self.month.open_at(period(self.lens, self.offset, self.anchor)[1])
 
     def reload(self):
@@ -1014,6 +1126,7 @@ class Window(QWidget):
             self.album.clear()
             self.transition.finish()
             self.history = None
+            self.shelf.clear()
             if not keep_selection or (
                 self.picked and self.picked.key.startswith("zen-site:")
             ):
@@ -1027,12 +1140,13 @@ class Window(QWidget):
         self.lenses.setText(self.lens + "  ⌄")
         self.adapt()
         first, last = period(self.lens, self.offset, self.anchor)
-        if travel and self.lens == "Day" and self.view != "Memories":
-            raw = self.days.get(first)
+        span = PERIODS[self.lens]
+        if travel and not self.presentation and self.view != "Memories":
+            raw = self.days.get(last, span)
             if raw:
                 self.present(raw, False)
                 return
-        self.read_key = self.days.key(first) if self.lens == "Day" else None
+        self.read_key = self.days.key(last, span)
         self.reader = QProcess(self)
         self.reader.finished.connect(lambda code, status: self.receive(code, quiet))
         self.reader.errorOccurred.connect(
@@ -1146,15 +1260,18 @@ class Window(QWidget):
         self.history = data
         if self.panel.isVisible():
             self.panel.sync()
-        if self.lens == "Day" and not self.presentation:
-            day = self.anchor + timedelta(days=self.offset)
-            if fetched and self.days.key(day) == self.read_key:
-                self.days.put(day, raw)
-            self.days.schedule(day, self.travel)
+        self.update_footer()
+        if fetched and not self.presentation:
+            span = PERIODS[self.lens]
+            last = period(self.lens, self.offset, self.anchor)[1]
+            if self.days.key(last, span) == self.read_key:
+                self.days.put(last, raw, span)
         self.period_change.fade(225 if self.travel else 300, self.travel)
         self.notice.setVisible(not data.total)
         self.content.setVisible(bool(data.total))
         if not data.total:
+            if not self.presentation:
+                self.days.schedule(self.travel)
             self.picked = None
             if filtered and data.observed:
                 self.notice.setText(
@@ -1182,6 +1299,8 @@ class Window(QWidget):
         if self.picked:
             self.picked = next((a for a in data.apps if a.key == self.picked.key), None)
         self.draw(reset=not quiet)
+        if not self.presentation:
+            self.days.schedule(self.travel)
         if self.source_at is not None and self.view == "Replay":
             for i, visit in enumerate(self.player.queue):
                 if visit.start <= self.source_at < visit.end:
@@ -1211,13 +1330,15 @@ class Window(QWidget):
     def draw(self, reset=True, animate=False):
         h = self.history
         if not h or not h.total:
+            self.shelf.refresh()
             return
         self.colors.apply(h, self.picked)
+        self.shelf.refresh()
         self.graph.display(h, self.picked, reset)
         self.coverage.setToolTip("")
         self.scope.setAccessibleName("Choose application")
         self.times.seekable = self.view in PLAYBACK
-        self.times.display(h, self.picked, animate or (reset and not self.reduced))
+        self.times.display(h, self.picked)
         if self.moment and not self.times.seekable:
             self.times.head = self.moment[0]
         if self.view == "Replay":
@@ -1255,45 +1376,56 @@ class Window(QWidget):
             )
             value = f"{count:,}"
         self.count.set_value(value, animate)
-        self.coverage.setText(
-            f"{duration(h.observed)} observed    ·    {duration(h.missing)} untracked    ·    {duration(h.audio)} with background audio"
+        totals = (
+            (duration(h.observed), "observed"),
+            (duration(h.missing), "untracked"),
+            (duration(h.audio), "with background audio"),
         )
         if self.view == "Night Sky":
-            self.coverage.setToolTip(self.coverage.text())
+            self.coverage.setToolTip("   ·   ".join(f"{n} {what}" for n, what in totals))
             self.timeline_hints()
+        else:
+            self.footer(totals)
         self.graph.motion(self.reduced)
         self.describe(None)
 
+    def footer(self, items):
+        # Only local shortcuts and formatted durations. Wrap between groups
+        # so a keyboard shortcut always stays beside its action.
+        parts = []
+        for value, description in items:
+            if value:
+                value = value.replace(" ", "&nbsp;")
+                value = f'<span style="color:{ink.secondary}; font-weight:600">{value}</span>&nbsp;&nbsp;'
+            parts.append(value + description.replace(" ", "&nbsp;"))
+        self.coverage.setText("&nbsp;&nbsp;&nbsp; &nbsp;&nbsp;&nbsp;".join(parts))
+
     def timeline_hints(self):
-        self.coverage.setText(
-            "Drag the timeline   ·   P   Play / pause   ·   ←  →   Step"
-            if not self.reduced
-            else "Drag the timeline   ·   ←  →   Step"
-        )
+        items = [("← →", "Step")]
+        if not self.reduced:
+            items.append(("P", "Play / pause"))
+        self.footer([*items, ("", "Drag to seek")])
 
     def replay_hints(self):
+        items = [("← →", "Skip")]
         if self.memory_return:
-            self.coverage.setText(
-                "Alt+↑   Back to Memories     ·     ←  →   Skip     ·     P   Play / pause"
-                if not self.reduced
-                else "Alt+↑   Back to Memories     ·     ←  →   Skip"
-            )
-            return
-        self.coverage.setText(
-            "←  →   Skip     ·     P   Step     ·     R   Random"
-            if self.reduced
-            else "←  →   Skip     ·     P   Play / pause     ·     R   Random"
-        )
+            items.insert(0, ("Alt+↑", "Back to Memories"))
+        if not self.reduced:
+            items.append(("P", "Play / pause"))
+        elif not self.memory_return:
+            items.append(("P", "Step"))
+        if not self.memory_return:
+            items.append(("R", "Random"))
+        self.footer(items)
 
     def caption_text(self, text):
         self.caption.setToolTip(text)
+        if self.times.isHidden():
+            self.graph.setToolTip(text if self.graph.hover is not None else "")
         self.caption.set_value(
-            self.caption.fontMetrics().elidedText(
-                text,
-                Qt.TextElideMode.ElideMiddle,
-                max(90, self.width() - self.body.contentsMargins().left() * 2 - 12),
-            ),
+            text,
             not self.reduced
+            and self.caption.isVisible()
             and self.times.cursor is None
             and not (self.view == "Bloom" and self.graph.playing)
             and not (self.view == "Replay" and self.player.hover == "Groove")
@@ -1301,6 +1433,9 @@ class Window(QWidget):
         )
 
     def describe(self, key):
+        # Hiding the outgoing chart can emit a final hover event mid-switch.
+        if self.charts.currentIndex() != TABS.index(self.view):
+            return
         h = self.history
         if not h or not h.total:
             return
@@ -1326,10 +1461,15 @@ class Window(QWidget):
         )
         current = self.graph.by_id.get(key) if key is not None else self.picked
         self.times.highlight(key if not self.picked else None, not self.reduced)
-        if self.view in ("Rhythm", "Night Sky"):
+        # A visit can change while the pointer stays on one interval.
+        # Keep its readout until the pointer leaves the timeline.
+        if self.times.inspected is not None:
+            return
+        if self.view in ("Mosaic", "Rhythm", "Night Sky"):
+            index = self.graph.fragment if self.view == "Mosaic" else self.graph.bin
             self.times.cursor = (
-                self.graph.bin - h.low
-                if self.graph.bin is not None and h.low <= self.graph.bin < h.high
+                index - h.low
+                if index is not None and h.low <= index < h.high
                 else None
             )
             self.times.update()
@@ -1368,7 +1508,7 @@ class Window(QWidget):
     def inspect(self, index):
         if not self.history:
             return
-        if self.view == "Night Sky":
+        if self.view in ("Night Sky", "Mosaic"):
             self.graph.inspect(index)
         elif self.view == "Rhythm":
             self.graph.bin = index if index >= 0 else None
@@ -1385,6 +1525,7 @@ class Window(QWidget):
             return
         self.panel.cancel_read()
         self.days.clear()
+        self.shelf.clear()
         self.month.hide()
         self.cancel()
         self.finish_motion()

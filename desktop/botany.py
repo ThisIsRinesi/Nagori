@@ -26,16 +26,6 @@ def vector(angle, radius):
     return QPointF(cos(angle) * radius, sin(angle) * radius)
 
 
-def wash(p, center, radius, color, strength):
-    gradient = QRadialGradient(center, radius)
-    gradient.setColorAt(0, alpha(color, strength))
-    gradient.setColorAt(0.52, alpha(color, strength // 3))
-    gradient.setColorAt(1, alpha(color, 0))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(gradient)
-    p.drawEllipse(center, radius, radius)
-
-
 def outline(curl, petal=True):
     path = QPainterPath()
     if petal:

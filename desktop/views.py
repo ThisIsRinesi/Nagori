@@ -1,12 +1,14 @@
 """Time shares and synchronized app activity, using the same foreground snapshot."""
 
-from PySide6.QtCore import Qt, QPointF, QRectF, Signal, QVariantAnimation, QEasingCurve
+from PySide6.QtCore import Qt, QPointF, QRectF, Signal, QVariantAnimation, QEasingCurve, QTimer
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QLinearGradient
 from PySide6.QtWidgets import QWidget
 
 from theme import ink, MONO, font, alpha, mix
-from motion import tween, smooth
+from motion import HOVER_MS, Changeover, tween, smooth
+import glass
 from history import duration
+from timeline import clock_marks, spans
 
 
 def share(seconds, total):
@@ -64,7 +66,7 @@ class Diagram(QWidget):
         self.intro.setEasingCurve(QEasingCurve.Type.Linear)
         self.intro.valueChanged.connect(self.update_frame)
         self.progress = 1.0
-        self.focus = tween(self, 150, lambda _: self.update())
+        self.focus = tween(self, HOVER_MS, lambda _: self.update())
         self.was = None
 
     def update_frame(self, progress):
@@ -128,6 +130,16 @@ class Diagram(QWidget):
             value = old + (value - old) * self.focus.currentValue()
         return value
 
+    def visibility(self, app, dim=0.78):
+        """Fade other apps gradually on entry and exit, even between targets."""
+        if self.hover is None and self.focus.state() != QVariantAnimation.State.Running:
+            return 1.0
+        weight = float(self.hover is not None)
+        if self.focus.state() == QVariantAnimation.State.Running:
+            prior = float(self.was is not None)
+            weight = prior + (weight - prior) * self.focus.currentValue()
+        return 1 - (1 - dim) * (weight - self.emphasis(app))
+
     def mouseMoveEvent(self, event):
         self.highlight(self.target(event.position()))
 
@@ -144,10 +156,195 @@ class Diagram(QWidget):
 class Mosaic(Diagram):
     def __init__(self):
         super().__init__()
-        self.setAccessibleName("Focus by area. Choose a tile to isolate an app.")
+        self.setAccessibleName("Focus by area. Select a tile, glass region or app name.")
+        self.layout_name = "Tiles"
+        self.regions = self.window_art = self.bin = self.fragment = None
+        self.glass_colors = None
+        self.changeover = Changeover(self)
+        self.changeover.run.finished.connect(self.reflect)
+        self.reflection = tween(self, 1800, lambda _: self.update(), QEasingCurve.Type.InOutSine)
+        self.settled = QTimer(self, singleShot=True, interval=100)
+        self.settled.timeout.connect(self.rebuild)
+
+    def rebuild(self):
+        self.regions = self.window_art = None
+        self.update()
+
+    def resizeEvent(self, event):
+        self.changeover.finish()
+        if self.regions is not None:
+            self.settled.start()
+
+    def motion(self, reduced):
+        super().motion(reduced)
+        if reduced:
+            self.changeover.finish()
+            self.reflection.stop()
+
+    def hideEvent(self, event):
+        self.changeover.finish()
+        self.reflection.stop()
+        super().hideEvent(event)
+
+    def reflect(self):
+        if self.layout_name == "Stained Glass" and not self.reduced and self.isVisible():
+            self.reflection.start()
+
+    def display(self, h, picked, reset=True):
+        self.changeover.finish()
+        self.reflection.stop()
+        same_report = self.history is h
+        self.bin = self.fragment = None
+        super().display(h, picked, reset)
+        # Isolating an app usually changes only the overlay. A new report
+        # or a different set of visible groups needs new glass boundaries.
+        if not same_report or (self.regions and self.regions.keys() != self.by_id.keys()):
+            self.regions = self.window_art = None
+        colors = tuple(app.tint for app in self.groups)
+        if self.glass_colors != colors:
+            self.window_art = None
+            self.glass_colors = colors
+        if reset:
+            self.reflect()
+
+    def set_style(self, name):
+        if name == self.layout_name:
+            return
+        self.intro.stop()
+        self.progress = 1
+        self.reflection.stop()
+        animate = self.history and self.isVisible() and not self.reduced
+        if animate:
+            interrupted = self.changeover.isVisible()
+            self.changeover.capture()
+            if not interrupted:
+                source = self.changeover.sample(self)
+        self.layout_name = name
+        self.hits = {}
+        self.bin = self.fragment = self.hover = self.was = None
+        self.focus.stop()
+        self.unsetCursor()
+        self.setToolTip("")
+        self.update()
+        if self.history:
+            self.preview.emit(None)
+        if animate:
+            if interrupted:
+                self.changeover.fade(205)
+            else:
+                direction = 1 if name == "Stained Glass" else -1
+                self.changeover.morph(source, self.changeover.sample(self), direction)
+
+    def inspect(self, index):
+        if self.layout_name == "Stained Glass":
+            self.reflection.stop()
+            self.bin = index if index >= 0 else None
+            self.update()
+
+    def arrange_glass(self):
+        if self.regions is None:
+            self.glass_size = self.size()
+            self.regions = glass.regions(self.groups, self.glass_size)
+        return (self.width() / self.glass_size.width(), self.height() / self.glass_size.height())
+
+    def glass_point(self, point):
+        sx, sy = self.arrange_glass()
+        return QPointF(point.x() / sx, point.y() / sy)
+
+    def target(self, point):
+        if self.layout_name == "Stained Glass" and self.history:
+            pt = self.glass_point(point)
+            return next(
+                (key for key, region in self.regions.items() if region.path.contains(pt)), None
+            )
+        return super().target(point)
+
+    def mouseMoveEvent(self, event):
+        point = event.position()
+        key = self.target(point)
+        old = self.fragment
+        self.fragment = None
+        if self.layout_name == "Stained Glass" and key is not None:
+            self.reflection.stop()
+            pt = self.glass_point(point)
+            for index, pane in self.regions[key].pieces.items():
+                if pane.box.contains(pt) and pane.path.contains(pt):
+                    self.fragment = index
+                    break
+        if self.hover == key and old != self.fragment:
+            self.preview.emit(key)
+            self.update()
+        self.highlight(key)
+
+    def leaveEvent(self, event):
+        self.fragment = None
+        super().leaveEvent(event)
+
+    def paint_glass(self, p):
+        sx, sy = self.arrange_glass()
+        ratio = self.devicePixelRatioF()
+        if self.window_art is None or self.window_art.devicePixelRatio() != ratio:
+            self.window_art = glass.window(self.glass_size, ratio, self.regions, self.groups)
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.setOpacity(smooth(self.progress))
+        p.scale(sx, sy)
+        bounds = QRectF(0, 0, self.glass_size.width(), self.glass_size.height())
+        frame = QPainterPath()
+        frame.addRoundedRect(bounds.adjusted(2, 2, -2, -2), 12, 12)
+        p.setClipPath(frame)
+        p.drawPixmap(0, 0, self.window_art)
+        if self.reflection.state() == QVariantAnimation.State.Running:
+            # Let light find each interval in recorded order. This is a
+            # single reveal, and the timeline takes over on inspection.
+            if self.bin is None and self.hover is None:
+                position = self.reflection.currentValue()
+                glass.sweep(p, bounds, position)
+                span = self.history.high - self.history.low
+                for region in self.regions.values():
+                    for i, piece in region.pieces.items():
+                        middle = (i - self.history.low + 0.5) / span
+                        strength = 1 - abs(position * 1.24 - 0.12 - middle) / 0.12
+                        if strength > 0:
+                            p.fillPath(piece.path, alpha("#ffe3ae", round(72 * smooth(strength))))
+        for app in self.groups:
+            region = self.regions[app.index]
+            light = 1 if self.picked == app else self.emphasis(app)
+            dim = 1 - self.visibility(app, 0.66)
+            if self.picked and self.picked != app:
+                dim = 0.62 * (1 - light)
+            if self.bin is not None:
+                dim = 0.52
+            if dim:
+                p.fillPath(region.path, alpha("#100c18", round(dim * 255)))
+            if self.bin is not None:
+                piece = region.pieces.get(self.bin)
+                if piece and (not self.picked or app == self.picked):
+                    glass.illuminate(p, piece, app.tint, 1)
+            elif light:
+                glass.illuminate(p, region, app.tint, light)
+                if app.index == self.hover and self.fragment is not None:
+                    pane = region.pieces[self.fragment]
+                    glass.illuminate(p, pane, app.tint, light)
+            p.save()
+            p.setOpacity(p.opacity() * (1 - dim * 0.67))
+            glass.lettering(
+                p, region, app.name, share(app.seconds, self.history.total),
+                duration(app.seconds),
+            )
+            p.restore()
+        p.setPen(QPen(alpha("#ffdfa7", 155), 2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(frame)
+        p.restore()
 
     def description(self, current):
         app = current or self.groups[0]
+        if self.fragment is not None and self.hover == app.index:
+            stamp = self.history.tick(self.fragment, True)
+            part = duration(app.amounts[self.fragment])
+            pct = share(app.seconds, self.history.total)
+            return f"{app.name}   ·   {duration(app.seconds)} ({pct})   ·   {stamp}   ·   {part}"
         return f"{app.name}   ·   {duration(app.seconds)}   ·   {share(app.seconds, self.history.total)} of focus"
 
     def tiles(self):
@@ -156,6 +353,12 @@ class Mosaic(Diagram):
             yield app, box, box.adjusted(gap, gap, -gap, -gap)
 
     def bands(self, steps):
+        if self.layout_name == "Stained Glass":
+            sx, sy = self.arrange_glass()
+            return {
+                a.index: (a.tint, self.regions[a.index].band(sx, sy, steps))
+                for a in self.groups
+            }
         bands = {}
         for app, _, rect in self.tiles():
             xs = (rect.left() + rect.width() * i / steps for i in range(steps + 1))
@@ -168,13 +371,19 @@ class Mosaic(Diagram):
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self.layout_name == "Stained Glass":
+            self.paint_glass(p)
+            p.end()
+            return
         self.hits = {}
         for i, (app, box, tile) in enumerate(self.tiles()):
             self.hits[app.index] = box
             p.save()
             emphasis = 1.0 if app == self.picked else self.emphasis(app)
             if self.picked:
-                p.setOpacity(0.40 + 0.60 * emphasis)
+                p.setOpacity(0.42 + 0.58 * emphasis)
+            else:
+                p.setOpacity(self.visibility(app))
             grow = smooth((self.progress - i * 0.035) / 0.755)
             if grow <= 0:
                 p.restore()
@@ -186,13 +395,13 @@ class Mosaic(Diagram):
             w, h = tile.width(), tile.height()
             p.translate(-w * 0.5, -h * 0.5)
             rect = QRectF(0, 0, w, h)
-            shade = QLinearGradient(0, 0, w, h)
-            shade.setColorAt(0, QColor(mix(app.tint, ink.text, 0.11 + 0.12 * emphasis)))
-            shade.setColorAt(0.56, QColor(app.tint))
-            shade.setColorAt(1, QColor(mix(app.tint, ink.base, 0.09)))
+            shade = QLinearGradient(0, 0, w * 0.4, h)
+            shade.setColorAt(0, QColor(mix(app.tint, ink.text, 0.22 + 0.12 * emphasis)))
+            shade.setColorAt(0.48, QColor(app.tint))
+            shade.setColorAt(1, QColor(mix(app.tint, ink.base, 0.16)))
             p.setBrush(shade)
             border = alpha(ink.text, round(225 * emphasis))
-            p.setPen(QPen(border, 2.5) if emphasis else Qt.PenStyle.NoPen)
+            p.setPen(QPen(border, 2.5) if emphasis else QPen(alpha(ink.text, 45), 1))
             radius = min(12, min(w, h) * 0.15)
             if min(w, h) > 2:
                 p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), radius, radius)
@@ -237,7 +446,7 @@ class Mosaic(Diagram):
             return
         p.drawText(QPointF(margin, margin + metrics.ascent()), name)
         top = margin + metrics.height()
-        p.setFont(font(round(min(17, max(12, w * 0.04))), 500, MONO))
+        p.setFont(font(round(min(15, max(12, w * 0.04))), 500, MONO))
         p.drawText(
             QPointF(margin, top + p.fontMetrics().ascent() + 3), duration(app.seconds)
         )
@@ -263,12 +472,15 @@ class Mosaic(Diagram):
         dx = width / len(peaks)
         curve = ridge([amplitude * n / peak for n in peaks], 0, dx)
         p.translate(margin, h - margin)
-        p.fillPath(curve, alpha(ink.base, 62))
+        light = QLinearGradient(0, -amplitude, 0, 0)
+        light.setColorAt(0, alpha(ink.base, 106))
+        light.setColorAt(1, alpha(ink.base, 16))
+        p.fillPath(curve, light)
         p.setBrush(Qt.BrushStyle.NoBrush)
         for i in range(1, 7):
             p.save()
             p.scale(1, i / 6)
-            pen = QPen(alpha(ink.base, 195 if i == 6 else 90), 1.55 if i == 6 else 0.85)
+            pen = QPen(alpha(ink.base, 195 if i == 6 else 32 + i * 12), 1.55 if i == 6 else 0.85)
             pen.setCosmetic(True)
             p.setPen(pen)
             p.drawPath(curve)
@@ -398,23 +610,27 @@ class Rhythm(Diagram):
         w = self.width()
         h = self.top + self.step * len(self.groups)
         p.setFont(font(11, 500, MONO))
-        last = -100
-        for i in range(self.history.low, self.history.high):
-            x = self.left + (i - self.history.low) * self.dx
-            if not self.history.bins[i]["observed"]:
-                p.fillRect(
-                    QRectF(x, self.top, self.dx, h - self.top), QColor(ink.subtle)
-                )
-            if x - last < max(62, (w - self.left) / 9) or x + 45 > w:
+        bins = self.history.bins[self.history.low:self.history.high]
+        for first, end, recorded in spans(bins):
+            if not recorded:
+                x = self.left + first * self.dx
+                width = (end - first) * self.dx
+                fade = QLinearGradient(x, 0, x + width, 0)
+                for at, strength in ((0, 13), (0.5, 4), (1, 13)):
+                    fade.setColorAt(at, alpha(ink.text, strength))
+                p.fillRect(QRectF(x, self.top, width, h - self.top), fade)
+        last = self.left - 10
+        for offset, text in clock_marks(self.history, self.dx, w - self.left):
+            x = self.left + offset
+            width = p.fontMetrics().horizontalAdvance(text)
+            pos = max(self.left, min(x - width / 2, w - width - 1))
+            if pos < last + 9:
                 continue
-            text = self.history.tick(i)
-            if self.history.lens == "Week" and i and text == self.history.tick(i - 1):
-                continue
-            last = x
+            last = pos + width
             p.setPen(QPen(QColor(ink.line), 1, Qt.PenStyle.DotLine))
             p.drawLine(QPointF(x, self.top), QPointF(x, h))
             p.setPen(QColor(ink.muted))
-            p.drawText(QPointF(x, h + 18), text)
+            p.drawText(QPointF(pos, h + 18), text)
         cursor = None
         if self.bin is not None:
             cursor = self.left + (self.bin - self.history.low + 0.5) * self.dx
@@ -425,6 +641,8 @@ class Rhythm(Diagram):
             focus = 1.0 if app == self.picked else self.emphasis(app)
             if self.picked:
                 p.setOpacity(0.42 + 0.58 * focus)
+            else:
+                p.setOpacity(self.visibility(app))
             y = self.top + (i + 0.5) * self.step
             baseline = y + self.step * 0.43
             tint = QColor(mix(app.tint, ink.text, 0.14 * focus))
@@ -436,7 +654,7 @@ class Rhythm(Diagram):
                 )
                 p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(tint)
-            p.setFont(font(13 if self.left < 125 else 15, 650))
+            p.setFont(font(13 if self.left < 125 else 15, 600))
             name = p.fontMetrics().elidedText(
                 app.name, Qt.TextElideMode.ElideRight, int(self.left) - 10
             )
@@ -460,7 +678,8 @@ class Rhythm(Diagram):
                 )
             p.translate(0, baseline)
             grad = QLinearGradient(0, -self.step * 0.82 / scale, 0, 0)
-            grad.setColorAt(0, tint)
+            grad.setColorAt(0, QColor(mix(app.tint, ink.text, 0.16)))
+            grad.setColorAt(0.34, tint)
             shadow = QColor(tint)
             shadow.setAlpha(28)
             grad.setColorAt(1, shadow)
@@ -471,7 +690,7 @@ class Rhythm(Diagram):
             for level in range(1, 9):
                 p.save()
                 stroke = QColor(tint)
-                stroke.setAlpha(255 if level == 8 else 95)
+                stroke.setAlpha(255 if level == 8 else 73)
                 pen = QPen(stroke, 1.8 if level == 8 else 0.7)
                 pen.setCosmetic(True)
                 p.setPen(pen)

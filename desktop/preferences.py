@@ -6,12 +6,17 @@ from tempfile import NamedTemporaryFile
 from PySide6.QtCore import QLockFile
 
 
+MOSAIC_STYLES = ("Tiles", "Stained Glass")
+
+
 class Preferences:
     def __init__(self, path, views):
         self.path = path
         self.views = views
 
     def valid(self, key, value):
+        if key == "mosaic_style":
+            return value in MOSAIC_STYLES
         if key == "start_view":
             return isinstance(value, str) and (not value or value in self.views)
         if key == "view":
@@ -28,6 +33,8 @@ class Preferences:
             data = json.loads(self.path.read_bytes())
             if not isinstance(data, dict) or data.get("version") != 1:
                 return {}
+            if data.get("replay_style") == "Stained Glass":
+                data.setdefault("mosaic_style", "Stained Glass")
             return {k: v for k, v in data.items() if self.valid(k, v)}
         except (ValueError, OSError, RecursionError):
             return {}

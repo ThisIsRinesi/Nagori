@@ -7,13 +7,14 @@ from random import Random
 from time import monotonic
 
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPen, QPainterPath, QTransform, QPixmap
+from PySide6.QtGui import QColor, QPainter, QPen, QTransform, QPixmap
 
-from botany import Flower, stem, stem_path, wash
+from botany import Flower, stem, stem_path
 from history import duration
 from motion import FrameClock, smooth
 from replay import moments
-from theme import ink, font, alpha, MONO
+from theme import ink, alpha, glow
+from transport import Transport
 from views import Diagram
 
 
@@ -83,12 +84,12 @@ class Bloom(Diagram):
         self.settled.timeout.connect(self.settle_size)
         self.clock.timeout.connect(self.tick)
         self.playing = False
-        self.elapsed = 0
+        self.elapsed = self.breeze = 0
         self.shown = 0
         self.new_tab = True
         self.unfolding = False
         self.petal = None
-        self.warm = False
+        self.transport = Transport(self)
 
     def display(self, h, picked, reset=True):
         same = (
@@ -158,7 +159,14 @@ class Bloom(Diagram):
         self.last = monotonic()
 
     def sync(self):
-        if self.history and self.isVisible() and not self.reduced:
+        # A finished bouquet can sway, but pause and scrub hold it still.
+        ambient = (
+            self.history
+            and not self.unfolding
+            and self.seek_mark is None
+            and self.shown == len(self.events)
+        )
+        if (self.playing or ambient) and self.isVisible() and not self.reduced:
             if not self.clock.isActive():
                 self.last = monotonic()
                 self.clock.start()
@@ -183,8 +191,10 @@ class Bloom(Diagram):
 
     def tick(self):
         now = monotonic()
+        dt = max(0, min(0.09, now - self.last))
+        self.breeze += dt * (1 if self.playing else 0.56)
         if self.playing:
-            self.elapsed += min(0.09, now - self.last)
+            self.elapsed += dt
             was = self.shown
             self.shown = bisect_right(self.starts, self.elapsed)
             if self.elapsed >= self.length:
@@ -194,6 +204,12 @@ class Bloom(Diagram):
             self.tell_time()
         self.last = now
         self.update()
+
+    @property
+    def active_tint(self):
+        if self.petal is not None:
+            return self.events[self.petal].app.tint
+        return self.events[self.shown - 1].app.tint if self.shown else ink.colors[0]
 
     def tell_time(self):
         if self.petal is not None:
@@ -247,6 +263,7 @@ class Bloom(Diagram):
             self.elapsed = self.starts[self.shown] if self.shown else 0
             self.last = monotonic()
             self.playing = self.unfolding = True
+        self.sync()
         self.tell_time()
         self.preview.emit(self.hover)
         self.update()
@@ -256,6 +273,7 @@ class Bloom(Diagram):
         self.playing = self.unfolding = False
         self.shown = max(0, min(len(self.events), count))
         self.petal = None
+        self.sync()
         self.tell_time()
         self.preview.emit(self.hover)
         self.update()
@@ -287,6 +305,7 @@ class Bloom(Diagram):
             self.floor = self.shown
             self.last = monotonic()
             self.playing = self.unfolding = True
+            self.sync()
             self.tell_time()
 
     def settle_size(self):
@@ -304,9 +323,9 @@ class Bloom(Diagram):
         self.size_key = key
         self.garden = None
         w, h = key[:2]
-        self.art = QRectF(0, 0, w, h - 42)
+        self.art = QRectF(0, 0, w, h - 54)
         for flower, (center, r) in zip(
-            self.flowers, layout(w, h - 42, len(self.flowers))
+            self.flowers, layout(w, h - 54, len(self.flowers))
         ):
             if self.settled.isActive() and flower.paths:
                 flower.center = center
@@ -314,7 +333,6 @@ class Bloom(Diagram):
             else:
                 flower.place(center, r, key[2])
                 flower.zoom = 1
-        self.button = QRectF(w * 0.5 - 66, h - 38, 34, 34)
 
     def root(self, flower):
         return QPointF(
@@ -366,7 +384,7 @@ class Bloom(Diagram):
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         p.save()
         p.setClipRect(self.art)
-        now = 0 if self.reduced else monotonic()
+        now = 0 if self.reduced else self.breeze
         w, h = self.art.width(), self.art.height()
         self.transforms = {}
         growing = self.growth(len(self.flowers) - 1) < 1
@@ -379,7 +397,7 @@ class Bloom(Diagram):
                 back = QPainter(self.garden)
                 back.setRenderHint(QPainter.RenderHint.Antialiasing)
                 for f in self.flowers:
-                    wash(back, f.center, f.radius * 1.76, f.app.tint, 32)
+                    glow(back, f.center, f.radius * 1.76, f.app.tint, 32)
                     stem(back, self.root(f), f.center, f.radius, f.app.tint, f.phase, 1)
                 back.end()
             p.drawPixmap(0, 0, self.garden)
@@ -388,12 +406,12 @@ class Bloom(Diagram):
             growth = self.growth(i)
             end = f.center
             if growing:
-                wash(p, end, f.radius * 1.76, f.app.tint, round(32 * growth))
+                glow(p, end, f.radius * 1.76, f.app.tint, round(32 * growth))
                 end = stem(
                     p, self.root(f), f.center, f.radius, f.app.tint, f.phase, growth
                 )
             if strength:
-                wash(p, end, f.radius * 1.42, f.app.tint, round(54 * strength))
+                glow(p, end, f.radius * 1.42, f.app.tint, round(54 * strength))
             if not self.reduced:
                 end = end + QPointF(
                     sin(now * 0.81 + f.phase) * f.radius * 0.019,
@@ -420,7 +438,7 @@ class Bloom(Diagram):
             p.setWorldTransform(self.transforms[f.app.index])
             count = bisect_right(f.ids, self.shown - 1)
             self.open_counts[f.app.index] = count
-            p.setOpacity(1 if self.hover in (None, f.app.index) else 0.59)
+            p.setOpacity(self.visibility(f.app, 0.59))
             if count:
                 baked = count
                 opening = []
@@ -448,28 +466,14 @@ class Bloom(Diagram):
                 p.drawEllipse(QPointF(), f.radius * 0.04, f.radius * 0.069)
             p.restore()
         p.restore()
-        self.controls(p)
-        p.end()
-
-    def controls(self, p):
-        c = self.button.center()
-        tint = ink.colors[0]
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(alpha(tint, 60 if self.warm else 29))
-        p.drawEllipse(c, 16, 16)
-        p.setBrush(QColor(tint))
-        if self.playing:
-            for dx in (-4, 1):
-                p.drawRoundedRect(QRectF(c.x() + dx, c.y() - 5, 3, 10), 1, 1)
-        else:
-            path = QPainterPath(c + QPointF(-3, -6))
-            path.lineTo(c + QPointF(6, 0))
-            path.lineTo(c + QPointF(-3, 6))
-            p.fillPath(path, QColor(tint))
-        p.setFont(font(13, 600, MONO))
-        p.setPen(QColor(ink.text))
         suffix = "petal" if self.shown == 1 else "petals"
-        p.drawText(c + QPointF(28, 5), f"{self.shown:,} {suffix}")
+        self.transport.footer(
+            p,
+            self.active_tint,
+            f"{self.shown:,} {suffix}",
+            "Rewind    P" if self.shown == len(self.events) else "Show all    P",
+        )
+        p.end()
 
     def description(self, current):
         if self.petal is not None:
@@ -507,10 +511,6 @@ class Bloom(Diagram):
 
     def mouseMoveEvent(self, event):
         point = event.position()
-        warm = self.button.contains(point)
-        if warm != self.warm:
-            self.warm = warm
-            self.update()
         old = self.petal
         key, self.petal = self.find(point)
         if self.hover == key and self.petal != old:
@@ -519,13 +519,8 @@ class Bloom(Diagram):
         self.highlight(key)
         if old != self.petal:
             self.tell_time()
-        if warm:
-            self.setCursor(Qt.CursorShape.PointingHandCursor)
-        elif key is None:
-            self.unsetCursor()
 
     def leaveEvent(self, event):
-        self.warm = False
         self.petal = None
         super().leaveEvent(event)
         if self.history:
@@ -534,9 +529,6 @@ class Bloom(Diagram):
     def mousePressEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
             return
-        if self.button.contains(event.position()):
-            self.toggle()
-        else:
-            key, i = self.find(event.position())
-            if key is not None:
-                self.pick.emit(self.events[i].app.index if i is not None else key)
+        key, i = self.find(event.position())
+        if key is not None:
+            self.pick.emit(self.events[i].app.index if i is not None else key)

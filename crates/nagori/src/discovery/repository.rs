@@ -16,7 +16,6 @@ pub struct Writer {
 }
 const DISCOVERY: &str = "SELECT json_object('id',id,'analytical_family',analytical_family,'semantic_signature',semantic_signature,'subjects',json(subjects_json),'state',state,'current_revision',current_revision,'version',version,'created_at_ts',created_at) FROM discoveries WHERE id=?1";
 const REVISION: &str = "SELECT json_object('id',id,'discovery_id',discovery_id,'sequence',sequence,'state',state,'evidence',json(evidence_json),'created_at_ts',created_at) FROM evidence_revisions WHERE id=?1";
-const CHAPTER: &str = "SELECT json_object('id',id,'origin',origin,'user_title',user_title,'user_description',user_description,'generated_title',generated_title,'original_suggested_bounds',json(original_bounds),'latest_suggested_bounds',json(latest_bounds),'user_bounds',json(user_bounds),'archived',json(CASE archived WHEN 1 THEN 'true' ELSE 'false' END),'dismissed',json(CASE dismissed WHEN 1 THEN 'true' ELSE 'false' END),'origin_discovery',origin_discovery,'original_revision',original_revision,'latest_revision',latest_revision,'version',version,'created_at_ts',created_at) FROM chapters WHERE id=?1";
 
 pub(super) fn encode<T: Serialize>(value: &T) -> Result<String> {
     Ok(serde_json::to_string(value)?)
@@ -71,7 +70,7 @@ impl Reader {
             RepositoryError::ForeignStore
         );
         ensure!(
-            i32::from_be_bytes(header[60..64].try_into()?) as i64 == SCHEMA_VERSION,
+            schema::supported(i32::from_be_bytes(header[60..64].try_into()?) as i64),
             RepositoryError::IncompatibleSchema
         );
         if header[18] == 2 || header[19] == 2 {
@@ -117,29 +116,10 @@ impl Reader {
         }
         Ok(out)
     }
-    pub fn chapter(&self, id: &Id) -> Result<Option<Chapter>> {
-        let out: Option<Chapter> = one(&self.conn, CHAPTER, id)?;
-        if let Some(c) = &out {
-            for b in [
-                &c.original_suggested_bounds,
-                &c.latest_suggested_bounds,
-                &c.user_bounds,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                b.validate()?;
-            }
-            ensure!(
-                c.user_bounds.is_some() || c.latest_suggested_bounds.is_some(),
-                "chapter has no bounds"
-            );
-            ensure!(
-                c.user_title.is_some() || c.generated_title.is_some(),
-                "chapter has no title"
-            );
-        }
-        Ok(out)
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))?)
     }
     pub fn user_state(&self, id: &Id) -> Result<Option<DiscoveryUserState>> {
         one(
@@ -157,17 +137,6 @@ impl Reader {
         )?
         .iter()
         .map(|id| need(self.discovery(id)?))
-        .collect()
-    }
-    pub fn chapters(&self, after: Option<&Id>, limit: usize) -> Result<Vec<Chapter>> {
-        ids(
-            &self.conn,
-            "SELECT id FROM chapters WHERE id>?1 ORDER BY id LIMIT ?2",
-            after.map_or("", Id::as_str),
-            limit,
-        )?
-        .iter()
-        .map(|id| need(self.chapter(id)?))
         .collect()
     }
     pub fn revisions(
@@ -188,28 +157,12 @@ impl Reader {
             .map(|id| need(self.revision(&Id::try_from(id).map_err(anyhow::Error::msg)?)?))
             .collect()
     }
-    pub fn associations(
-        &self,
-        chapter_id: &Id,
-        after: Option<&AssociationCursor>,
-        limit: usize,
-    ) -> Result<Vec<Association>> {
-        let after_id = after.map_or("", |cursor| cursor.discovery_id.as_str());
-        let after_role = after
-            .map(|cursor| name(&cursor.role))
-            .transpose()?
-            .unwrap_or_default();
-        let mut stmt = self.conn.prepare("SELECT json_object('chapter_id',chapter_id,'discovery_id',discovery_id,'revision_id',revision_id,'role',role) FROM chapter_discoveries WHERE chapter_id=?1 AND (discovery_id,role)>(?2,?3) ORDER BY discovery_id,role LIMIT ?4")?;
-        stmt.query_map(
-            params![chapter_id.as_str(), after_id, after_role, page(limit)?],
-            |r| r.get::<_, String>(0),
-        )?
-        .map(|r| decode(r?))
-        .collect()
-    }
+    /// Filter retired v1 operations before pagination so cursors keep advancing.
     pub fn actions(&self, after_sequence: i64, limit: usize) -> Result<Vec<Action>> {
         ensure!(after_sequence >= 0, "invalid action cursor");
-        let mut stmt=self.conn.prepare("SELECT json_object('sequence',sequence,'request_id',id,'operation',json(operation_json),'created_at_ts',created_at) FROM write_requests WHERE sequence>?1 ORDER BY sequence LIMIT ?2")?;
+        let mut stmt=self.conn.prepare("SELECT json_object('sequence',sequence,'request_id',id,'operation',json(operation_json),'created_at_ts',created_at) FROM write_requests WHERE sequence>?1
+         AND json_extract(operation_json, '$.kind') IN ('create_discovery','append_revision','set_discovery_user_state')
+         ORDER BY sequence LIMIT ?2")?;
         stmt.query_map(params![after_sequence, page(limit)?], |r| {
             r.get::<_, String>(0)
         })?
@@ -302,7 +255,7 @@ impl Writer {
         let result = (|| {
             let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
             configure(&conn)?;
-            schema::migrate_initial(&mut conn, schema::V1)?;
+            schema::migrate_initial(&mut conn, schema::V2)?;
             // Publish the immutable ownership/version header in the new main
             // file before any reader preflight. Only explicit initialization.
             conn.execute_batch("PRAGMA wal_checkpoint(FULL)")?;
@@ -445,19 +398,6 @@ fn receipt(id: &Id, version: i64, revision: Option<&Id>) -> Receipt {
         replayed: false,
     }
 }
-fn established(tx: &Connection, discovery: &Id, revision: &Id) -> Result<()> {
-    let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM discoveries WHERE id=?1 AND current_revision=?2 AND state='established')",params![discovery.as_str(),revision.as_str()],|r|r.get(0))?;
-    ensure!(
-        valid,
-        "a suggested chapter requires the current established revision"
-    );
-    Ok(())
-}
-fn load_chapter(tx: &Connection, id: &Id, expected: i64) -> Result<(Chapter, i64)> {
-    let c: Chapter = need(one(tx, CHAPTER, id)?)?;
-    let next = check_version(c.version, expected)?;
-    Ok((c, next))
-}
 fn apply_operation(
     tx: &Connection,
     op: &Operation,
@@ -543,115 +483,6 @@ fn apply_operation(
             )?;
             Ok(receipt(discovery_id, sequence, Some(revision_id)))
         }
-        Operation::CreateUserChapter {
-            id,
-            title,
-            description,
-            bounds,
-        } => {
-            text(title, 65536)?;
-            if let Some(d) = description {
-                text(d, 65536)?;
-            }
-            bounds.validate()?;
-            tx.execute("INSERT INTO chapters(id,origin,user_title,user_description,user_bounds,version,created_at) VALUES(?1,'user',?2,?3,?4,1,?5)",params![id.as_str(),title,description,encode(bounds)?,now])?;
-            Ok(receipt(id, 1, None))
-        }
-        Operation::CreateSuggestedChapter {
-            id,
-            generated_title,
-            bounds,
-            discovery_id,
-            revision_id,
-        } => {
-            text(generated_title, 65536)?;
-            bounds.validate()?;
-            established(tx, discovery_id, revision_id)?;
-            tx.execute("INSERT INTO chapters(id,origin,generated_title,original_bounds,latest_bounds,origin_discovery,original_revision,latest_revision,version,created_at) VALUES(?1,'suggested',?2,?3,?3,?4,?5,?5,1,?6)",params![id.as_str(),generated_title,encode(bounds)?,discovery_id.as_str(),revision_id.as_str(),now])?;
-            tx.execute(
-                "INSERT INTO chapter_discoveries VALUES(?1,?2,?3,'supporting')",
-                params![id.as_str(), discovery_id.as_str(), revision_id.as_str()],
-            )?;
-            Ok(receipt(id, 1, Some(revision_id)))
-        }
-        Operation::EditChapter {
-            id,
-            expected_version,
-            edit,
-        } => {
-            let (c, next) = load_chapter(tx, id, *expected_version)?;
-            match edit {
-                ChapterEdit::Rename { title } => {
-                    text(title, 65536)?;
-                    tx.execute(
-                        "UPDATE chapters SET user_title=?1,version=?2 WHERE id=?3",
-                        params![title, next, id.as_str()],
-                    )?;
-                }
-                ChapterEdit::Describe { description } => {
-                    if let Some(d) = description {
-                        text(d, 65536)?;
-                    }
-                    tx.execute(
-                        "UPDATE chapters SET user_description=?1,version=?2 WHERE id=?3",
-                        params![description, next, id.as_str()],
-                    )?;
-                }
-                ChapterEdit::SetBounds { bounds } => {
-                    bounds.validate()?;
-                    tx.execute(
-                        "UPDATE chapters SET user_bounds=?1,version=?2 WHERE id=?3",
-                        params![encode(bounds)?, next, id.as_str()],
-                    )?;
-                }
-                ChapterEdit::ClearBounds => {
-                    ensure!(
-                        c.origin == ChapterOrigin::Suggested,
-                        "user chapter needs authoritative bounds"
-                    );
-                    tx.execute(
-                        "UPDATE chapters SET user_bounds=NULL,version=?1 WHERE id=?2",
-                        params![next, id.as_str()],
-                    )?;
-                }
-                ChapterEdit::SetArchived { archived } => {
-                    tx.execute(
-                        "UPDATE chapters SET archived=?1,version=?2 WHERE id=?3",
-                        params![archived, next, id.as_str()],
-                    )?;
-                }
-                ChapterEdit::SetStatus {
-                    archived,
-                    dismissed,
-                } => {
-                    tx.execute(
-                        "UPDATE chapters SET archived=?1,dismissed=?2,version=?3 WHERE id=?4",
-                        params![archived, dismissed, next, id.as_str()],
-                    )?;
-                }
-            }
-            Ok(receipt(id, next, None))
-        }
-        Operation::UpdateSuggestion {
-            id,
-            expected_version,
-            generated_title,
-            bounds,
-            revision_id,
-        } => {
-            let (c, next) = load_chapter(tx, id, *expected_version)?;
-            ensure!(
-                c.origin == ChapterOrigin::Suggested,
-                "not a suggested chapter"
-            );
-            let discovery = need(c.origin_discovery)?;
-            text(generated_title, 65536)?;
-            bounds.validate()?;
-            established(tx, &discovery, revision_id)?;
-            // Deliberately cannot update user_title/user_description/user_bounds.
-            tx.execute("UPDATE chapters SET generated_title=?1,latest_bounds=?2,latest_revision=?3,version=?4 WHERE id=?5",params![generated_title,encode(bounds)?,revision_id.as_str(),next,id.as_str()])?;
-            Ok(receipt(id, next, Some(revision_id)))
-        }
         Operation::SetDiscoveryUserState {
             discovery_id,
             expected_version,
@@ -670,21 +501,6 @@ fn apply_operation(
             let next = check_version(version, *expected_version)?;
             tx.execute("UPDATE discovery_user_state SET seen_revision=?1,hidden=?2,dismissed=?3,version=?4 WHERE discovery_id=?5",params![seen_revision.as_ref().map(Id::as_str),hidden,dismissed,next,discovery_id.as_str()])?;
             Ok(receipt(discovery_id, next, seen_revision.as_ref()))
-        }
-        Operation::Associate {
-            chapter_id,
-            expected_version,
-            discovery_id,
-            revision_id,
-            role,
-        } => {
-            let (_, next) = load_chapter(tx, chapter_id, *expected_version)?;
-            tx.execute("INSERT INTO chapter_discoveries VALUES(?1,?2,?3,?4) ON CONFLICT(chapter_id,discovery_id,role) DO UPDATE SET revision_id=excluded.revision_id",params![chapter_id.as_str(),discovery_id.as_str(),revision_id.as_ref().map(Id::as_str),name(role)?])?;
-            tx.execute(
-                "UPDATE chapters SET version=?1 WHERE id=?2",
-                params![next, chapter_id.as_str()],
-            )?;
-            Ok(receipt(chapter_id, next, revision_id.as_ref()))
         }
     }
 }

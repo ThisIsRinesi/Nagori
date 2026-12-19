@@ -71,7 +71,7 @@ pub struct RestoreOutcome {
     pub source_checks: Vec<SourceCheck>,
 }
 /// Restore into a NEW path, then report compatibility using an explicit source
-/// inventory. Missing evidence never deletes chapters or rewrites telemetry.
+/// inventory. Missing evidence never rewrites telemetry.
 pub fn restore(
     backup: &Path,
     destination: &Path,

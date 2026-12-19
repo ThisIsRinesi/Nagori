@@ -207,78 +207,6 @@ pub struct DiscoveryUserState {
     pub dismissed: bool,
     pub version: i64,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChapterOrigin {
-    User,
-    Suggested,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Chapter {
-    pub id: Id,
-    pub origin: ChapterOrigin,
-    pub user_title: Option<String>,
-    pub user_description: Option<String>,
-    pub generated_title: Option<String>,
-    pub original_suggested_bounds: Option<DateBounds>,
-    pub latest_suggested_bounds: Option<DateBounds>,
-    pub user_bounds: Option<DateBounds>,
-    pub archived: bool,
-    pub dismissed: bool,
-    pub origin_discovery: Option<Id>,
-    pub original_revision: Option<Id>,
-    pub latest_revision: Option<Id>,
-    pub version: i64,
-    pub created_at_ts: i64,
-}
-impl Chapter {
-    pub fn effective_bounds(&self) -> Option<&DateBounds> {
-        self.user_bounds
-            .as_ref()
-            .or(self.latest_suggested_bounds.as_ref())
-    }
-    pub fn effective_title(&self) -> Option<&str> {
-        self.user_title
-            .as_deref()
-            .or(self.generated_title.as_deref())
-    }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AssociationRole {
-    Supporting,
-    Nested,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Association {
-    pub chapter_id: Id,
-    pub discovery_id: Id,
-    pub revision_id: Option<Id>,
-    pub role: AssociationRole,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AssociationCursor {
-    pub discovery_id: Id,
-    pub role: AssociationRole,
-}
-impl From<&Association> for AssociationCursor {
-    fn from(value: &Association) -> Self {
-        Self {
-            discovery_id: value.discovery_id.clone(),
-            role: value.role,
-        }
-    }
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ChapterEdit {
-    Rename { title: String },
-    Describe { description: Option<String> },
-    SetBounds { bounds: DateBounds },
-    ClearBounds,
-    SetStatus { archived: bool, dismissed: bool },
-    SetArchived { archived: bool },
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
@@ -292,44 +220,12 @@ pub enum Operation {
         state: DiscoveryState,
         evidence: Box<Evidence>,
     },
-    CreateUserChapter {
-        id: Id,
-        title: String,
-        description: Option<String>,
-        bounds: DateBounds,
-    },
-    CreateSuggestedChapter {
-        id: Id,
-        generated_title: String,
-        bounds: DateBounds,
-        discovery_id: Id,
-        revision_id: Id,
-    },
-    EditChapter {
-        id: Id,
-        expected_version: i64,
-        edit: ChapterEdit,
-    },
-    UpdateSuggestion {
-        id: Id,
-        expected_version: i64,
-        generated_title: String,
-        bounds: DateBounds,
-        revision_id: Id,
-    },
     SetDiscoveryUserState {
         discovery_id: Id,
         expected_version: i64,
         seen_revision: Option<Id>,
         hidden: bool,
         dismissed: bool,
-    },
-    Associate {
-        chapter_id: Id,
-        expected_version: i64,
-        discovery_id: Id,
-        revision_id: Option<Id>,
-        role: AssociationRole,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

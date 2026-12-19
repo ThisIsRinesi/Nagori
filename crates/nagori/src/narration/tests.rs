@@ -12,7 +12,6 @@ fn sample() -> Input {
         contract_version: 1,
         target_id: ident(1),
         revision_id: ident(2),
-        chapter_version: None,
         family: "growing-interest".into(),
         state: DiscoveryState::Established,
         lens: "month".into(),
@@ -372,7 +371,7 @@ fn cache_writer_lock_bounds_concurrency_and_preserves_foreign_files() {
     );
 }
 #[test]
-fn evidence_minimization_and_authored_chapters_are_immutable() {
+fn narration_minimizes_input_and_preserves_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let mut w = Writer::create(&dir.path().join("discovery.db")).unwrap();
     let subject = Subject {
@@ -411,45 +410,25 @@ fn evidence_minimization_and_authored_chapters_are_immutable() {
             evidence: Box::new(evidence.clone()),
         },
     );
-    apply(
-        &mut w,
-        Operation::CreateUserChapter {
-            id: ident(3),
-            title: "PRIVATE TITLE".into(),
-            description: Some("PRIVATE NOTE".into()),
-            bounds: sample().dates,
-        },
-    );
-    apply(
-        &mut w,
-        Operation::Associate {
-            chapter_id: ident(3),
-            expected_version: 1,
-            discovery_id: ident(1),
-            revision_id: Some(ident(2)),
-            role: AssociationRole::Supporting,
-        },
-    );
     let before = w.read().actions(0, 100).unwrap().len();
-    for kind in [Kind::Discovery, Kind::Chapter] {
-        let target = if matches!(kind, Kind::Discovery) {
-            ident(1)
-        } else {
-            ident(3)
-        };
-        let i = input(w.read(), kind, &target, &ident(2), "life", true).unwrap();
-        let bytes = serde_json::to_string(&i).unwrap();
-        assert!(
-            !bytes.contains("PRIVATE") && !bytes.contains("secret") && !bytes.contains("/private")
-        );
-        assert!(bytes.contains("editor"));
-        assert!(
-            i.options.iter().all(|line| line.contains("10%")
-                && line.contains("20%")
-                && line.contains("editor"))
-        );
-        assert!(i.options.iter().all(|line| line.len() < 512));
-    }
+    let i = input(
+        w.read(),
+        Kind::Discovery,
+        &ident(1),
+        &ident(2),
+        "life",
+        true,
+    )
+    .unwrap();
+    let bytes = serde_json::to_string(&i).unwrap();
+    assert!(!bytes.contains("PRIVATE") && !bytes.contains("secret") && !bytes.contains("/private"));
+    assert!(bytes.contains("editor"));
+    assert!(
+        i.options
+            .iter()
+            .all(|line| line.contains("10%") && line.contains("20%") && line.contains("editor"))
+    );
+    assert!(i.options.iter().all(|line| line.len() < 512));
     assert!(
         input(
             w.read(),
@@ -466,15 +445,6 @@ fn evidence_minimization_and_authored_chapters_are_immutable() {
         evidence
     );
     assert_eq!(w.read().actions(0, 100).unwrap().len(), before);
-    assert_eq!(
-        w.read()
-            .chapter(&ident(3))
-            .unwrap()
-            .unwrap()
-            .user_title
-            .as_deref(),
-        Some("PRIVATE TITLE")
-    );
 }
 
 #[test]

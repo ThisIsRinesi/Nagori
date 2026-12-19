@@ -84,6 +84,10 @@ def exercise(root, folder):
         require(w.view == "Memories" and w.album.position() == position, "Wrong story")
         w.choose_view("Mosaic")
         ready(w)
+        w.mosaic_buttons["Stained Glass"].click()
+        w.grab()
+        require(w.mosaic.window_art is not None, "Stained Glass did not render")
+        require(set(w.mosaic.regions) == set(w.mosaic.by_id), "Missing glass region")
         w.toggle_zen(True)
         ready(w)
         require(any(a.domain == "example.org" for a in w.history.apps), "No site")
@@ -136,6 +140,7 @@ def exercise(root, folder):
         require(abs(w.times.head - head) < 1e-6, "Playback position changed")
         w.toggle_playback()
         QTest.qWait(500)
+        require(w.player.disc is not None, "Vinyl did not render")
         progress = w.player.index, w.player.elapsed
         sizes = set()
         for width, height in [(320, 345), (620, 460), (1040, 810), (430, 660)]:

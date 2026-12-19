@@ -1,6 +1,10 @@
 # Nagori release plan
 
-Nagori lets people revisit their computer history through motion and color. Keep the viewer local and read-only, distinguish gaps from inactivity, and make every interaction work in a narrow tile or with reduced motion.
+Nagori is a private time capsule. A view should help someone recognize a day, notice a detail they had forgotten and find their way back to that moment.
+
+Give a brief visit time to register and let a long stay feel long. Keep landmarks still while the playhead moves. Use color to follow an app across views and motion to show how the same history fits together. Describe what was recorded and leave the meaning to the person who was there.
+
+Keep the viewer local and read-only, distinguish gaps from inactivity, and make every interaction work in a narrow tile or with reduced motion.
 
 ## 0.4.0 · Moving through time
 
@@ -24,10 +28,6 @@ Nagori lets people revisit their computer history through motion and color. Keep
 2. Allow a single launch with Zen attribution locked off, leaving saved preferences and recording unchanged.
 3. Extend presentation privacy to application names, exact times, tooltips and captured frames. Test across all views, navigation and transitions.
 4. Exercise recovery from failed background refreshes and long sessions before release.
-
-## 0.6.0 · Digital Seasons
-
-Explore changing interests on a continuous landscape spanning months. Let people revisit, name, merge or dismiss suggested chapters. See the [design proposal](digital-seasons.md) for the proposed interaction, evidence rules and acceptance checks.
 
 ## 0.7.0 · Personal artwork
 

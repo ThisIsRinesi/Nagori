@@ -1,8 +1,12 @@
 # Nagori
 
-Nagori turns your PC history into a record you can play. Drag across the grooves to jump between apps, roll the dice for a random moment, or watch the needle follow your day. The turntable is silent.
+Nagori is a private time capsule for ordinary days on your computer. A minute in a browser, a long stretch in a game, the editor you kept coming back to. Your history stays on your machine.
 
-Press 1–6 to explore the same history in six ways. Connections maps switches, Mosaic compares time shares, and Rhythm shows when each app was active. In Night Sky, the moving star follows direct switches as the timeline needle tracks each visit. Press **P** to pause or drag the timeline to seek. Bloom grows a bouquet from your history, one petal per visit. Replay brings you back to the turntable.
+Replay turns a day into a silent vinyl record. The needle lingers where you did. Drag across the grooves to seek, jump to one of the day's longest visits, or roll the die for a random moment.
+
+Press 1–6 to explore the same history in six ways. Connections maps switches, Mosaic compares time shares in **Tiles** or **Stained Glass**, and Rhythm shows when each app was active. In Night Sky, a moving star follows direct switches. Bloom grows a bouquet from your history, one petal per visit. Press **P** to pause Replay, Night Sky or Bloom.
+
+The shelf below each graph shows nearby recorded days, weeks, months or years. Choose a miniature to revisit that period in the same view. Use the clock beside the period menu or press **T** to open the timeline and drag to seek. Press **T** again to return to the shelf.
 
 Press **M** or **7** for **Memories**. Revisit an old favorite, a pair of apps you kept switching between or a moment from a year ago. Follow the lights, hover a day to find it in the artwork, then press **Enter** to replay the visit. **Alt+Up** takes you back to your place.
 
@@ -16,8 +20,8 @@ Recording needs Hyprland, `hyprctl`, systemd user services and `loginctl`. Insta
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xzf nagori-0.5.1-linux-x86_64.tar.gz
-cd nagori-0.5.1-linux-x86_64
+tar -xzf nagori-0.5.2-linux-x86_64.tar.gz
+cd nagori-0.5.2-linux-x86_64
 ./install.sh
 ```
 

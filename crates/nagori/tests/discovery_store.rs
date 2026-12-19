@@ -62,14 +62,18 @@ fn public_repository_roundtrip_and_existing_cli_leave_telemetry_unchanged() {
     let id = Id::generate().unwrap();
     let req = WriteRequest {
         id: Id::generate().unwrap(),
-        operation: Operation::CreateUserChapter {
-            id: id.clone(),
-            title: "Synthetic authored chapter".into(),
-            description: None,
-            bounds: DateBounds {
-                from: "2025-06-01".into(),
-                through: "2025-06-10".into(),
-                timezone: Some("UTC".into()),
+        operation: Operation::CreateDiscovery {
+            discovery: NewDiscovery {
+                id: id.clone(),
+                analytical_family: "fixture".into(),
+                semantic_signature: "synthetic-editor".into(),
+                subjects: vec![Subject {
+                    activity: ActivityRef {
+                        kind: ActivityKind::App,
+                        key: "synthetic-editor".into(),
+                    },
+                    role: SubjectRole::Subject,
+                }],
             },
         },
     };
@@ -77,8 +81,8 @@ fn public_repository_roundtrip_and_existing_cli_leave_telemetry_unchanged() {
     assert!(writer.apply(&req).unwrap().replayed);
     let reader = Reader::open(&path).unwrap();
     assert_eq!(
-        reader.chapter(&id).unwrap().unwrap().effective_title(),
-        Some("Synthetic authored chapter")
+        reader.discovery(&id).unwrap().unwrap().semantic_signature,
+        "synthetic-editor"
     );
     let archive = dir.path().join("backup.db");
     reader.backup_to(&archive).unwrap();
@@ -92,7 +96,7 @@ fn public_repository_roundtrip_and_existing_cli_leave_telemetry_unchanged() {
         },
     )
     .unwrap();
-    assert!(outcome.writer.read().chapter(&id).unwrap().is_some());
+    assert!(outcome.writer.read().discovery(&id).unwrap().is_some());
     outcome.writer.read().verify_integrity().unwrap();
     assert_eq!(fs::read(&activity).unwrap(), before);
     assert_eq!(

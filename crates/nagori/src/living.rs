@@ -807,21 +807,6 @@ mod tests {
             },
         )
         .unwrap();
-        let chapter = Id::generate().unwrap();
-        apply(
-            &mut writer,
-            Operation::CreateUserChapter {
-                id: chapter.clone(),
-                title: "Authored".into(),
-                description: None,
-                bounds: DateBounds {
-                    from: "2026-03-01".into(),
-                    through: "2026-03-31".into(),
-                    timezone: None,
-                },
-            },
-        )
-        .unwrap();
         change_recent(&mut report, 6000);
         evaluate_report(&mut writer, &report, "fixture").unwrap();
         let established = writer.read().discovery(&first.id).unwrap().unwrap();
@@ -851,15 +836,6 @@ mod tests {
         let user = writer.read().user_state(&first.id).unwrap().unwrap();
         assert!(user.hidden && user.dismissed);
         assert_eq!(user.seen_revision, first.current_revision);
-        assert_eq!(
-            writer
-                .read()
-                .chapter(&chapter)
-                .unwrap()
-                .unwrap()
-                .effective_title(),
-            Some("Authored")
-        );
         assert!(
             findings(writer.read(), &records[0].evidence.original_bounds).unwrap()["findings"]
                 .as_array()

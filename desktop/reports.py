@@ -1,9 +1,13 @@
-"""Small in-memory day cache and cancellable, read-only background requests."""
+"""Small in-memory period cache and cancellable, read-only background requests."""
 
 from collections import OrderedDict
-from datetime import date, timedelta
+import json
+from datetime import date
 from time import monotonic
+
 from PySide6.QtCore import QProcess, QTimer
+
+from history import History, PERIODS, period
 
 
 class Request:
@@ -45,20 +49,22 @@ class Days:
         self.owner = owner
         self.cache = OrderedDict()
         self.request = Request(owner)
-        self.delay = QTimer(owner, singleShot=True, interval=180)
+        self.delay = QTimer(owner, singleShot=True, interval=90)
         self.delay.timeout.connect(self.prefetch)
         self.pending = []
+        self.neighbors = {}
 
     def cancel(self):
         self.delay.stop()
         self.request.stop()
         self.pending.clear()
+        self.neighbors.clear()
 
     def clear(self):
         self.cancel()
         self.cache.clear()
 
-    def key(self, day):
+    def key(self, day, span=1):
         args = self.owner.args
         try:
             stat = args.database.stat()
@@ -70,10 +76,10 @@ class Days:
             config = None
         except OSError:
             return None
-        return (day, self.owner.zen_sites, stat.st_dev, stat.st_ino, config)
+        return (day, span, self.owner.zen_sites, stat.st_dev, stat.st_ino, config)
 
-    def get(self, day):
-        key = self.key(day)
+    def get(self, day, span=1):
+        key = self.key(day, span)
         if key in self.cache:
             expires, raw = self.cache.pop(key)
             if monotonic() < expires:
@@ -81,8 +87,8 @@ class Days:
                 return raw
         return None
 
-    def put(self, day, raw):
-        key = self.key(day)
+    def put(self, day, raw, span=1):
+        key = self.key(day, span)
         if key and raw and len(raw) <= self.LIMIT:
             self.cache.pop(key, None)
             self.cache[key] = (monotonic() + (15 if day == date.today() else 300), raw)
@@ -92,32 +98,60 @@ class Days:
             ):
                 self.cache.popitem(last=False)
 
-    def schedule(self, day, direction):
+    def schedule(self, direction):
+        """Read the closest recorded ranges first, with a bound on sparse history."""
         self.cancel()
-        if self.key(day) is None:
+        w = self.owner
+        if self.key(w.anchor) is None:
             return
-        offsets = (1, -1) if direction > 0 else (-1, 1)
+        step = PERIODS[w.lens]
+        sides = (1, -1) if direction > 0 else (-1, 1)
         self.pending = [
-            day + timedelta(days=i)
-            for i in offsets
-            if date.min.toordinal() <= day.toordinal() + i <= date.today().toordinal()
-        ]
-        self.delay.start()
+            delta
+            for distance in range(1, 9)
+            for delta in (distance * side for side in sides)
+            if 1 - w.anchor.toordinal() // step <= w.offset + delta <= 0
+        ][:8]
+        self.prefetch(defer=True)
 
-    def prefetch(self):
-        if not self.owner.isVisible() or self.owner.reader:
+    def collect(self, delta, raw):
+        try:
+            h = History(json.loads(raw), self.owner.lens)
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
             return
-        while self.pending:
-            day = self.pending.pop(0)
-            key = self.key(day)
-            if not key or self.get(day):
+        if h.total:
+            self.neighbors[delta] = h
+
+    def prefetch(self, defer=False):
+        w = self.owner
+        self.delay.stop()
+        if not w.isVisible() or w.reader or w.presentation or self.request.running:
+            return
+        span = PERIODS[w.lens]
+        while self.pending and len(self.neighbors) < 4:
+            delta = self.pending.pop(0)
+            first, last = period(w.lens, w.offset + delta, w.anchor)
+            key = self.key(last, span)
+            if not key:
+                break
+            cached = self.get(last, span)
+            if cached:
+                self.collect(delta, cached)
                 continue
 
-            def received(raw):
-                if self.key(day) == key:
-                    self.put(day, raw)
-                if self.pending:
-                    self.delay.start()
+            if defer:
+                self.pending.insert(0, delta)
+                self.delay.start()
+                return
 
-            self.request.start(day, day, received)
-            break
+            def received(raw):
+                if raw and self.key(last, span) == key:
+                    self.put(last, raw, span)
+                    self.collect(delta, raw)
+                self.prefetch()
+
+            self.request.start(first, last, received)
+            return
+        self.pending.clear()
+        w.shelf.populate(self.neighbors)
+        self.neighbors.clear()

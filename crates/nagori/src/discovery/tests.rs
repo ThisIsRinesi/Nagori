@@ -103,14 +103,6 @@ fn established(w: &mut Writer) {
     apply(w, create_discovery(id(1)));
     apply(w, append(id(1), None, id(2), DiscoveryState::Established));
 }
-fn user_chapter(n: u64, range: DateBounds) -> Operation {
-    Operation::CreateUserChapter {
-        id: id(n),
-        title: format!("User chapter {n}"),
-        description: None,
-        bounds: range,
-    }
-}
 fn context() -> SourceContext {
     SourceContext {
         dataset: SourceDataset::Present {
@@ -143,7 +135,7 @@ fn fresh_owned_schema_and_read_only_do_not_initialize_or_migrate() {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        1
+        SCHEMA_VERSION
     );
     assert_eq!(
         w.reader
@@ -198,7 +190,7 @@ fn migration_ddl_header_and_log_roll_back_together() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Connection::open(dir.path().join("migration.db")).unwrap();
     c.pragma_update(None, "journal_mode", "WAL").unwrap();
-    let invalid = format!("{}\nTHIS IS NOT SQL;", schema::V1);
+    let invalid = format!("{}\nTHIS IS NOT SQL;", schema::V2);
     assert!(schema::migrate_initial(&mut c, &invalid).is_err());
     assert!(c.is_autocommit());
     assert_eq!(
@@ -220,91 +212,43 @@ fn migration_ddl_header_and_log_roll_back_together() {
             .unwrap(),
         0
     );
-    schema::migrate_initial(&mut c, schema::V1).unwrap();
+    schema::migrate_initial(&mut c, schema::V2).unwrap();
     schema::validate(&c).unwrap();
 }
 #[test]
-fn independent_overlapping_manual_chapters_preserve_authorship_and_archive() {
-    let (_dir, mut w) = fresh();
-    apply(&mut w, user_chapter(10, original()));
-    apply(&mut w, user_chapter(11, bounds("2026-01-07", "2026-01-25")));
-    assert_eq!(w.read().chapters(None, 100).unwrap().len(), 2);
-    assert!(w.read().discoveries(None, 100).unwrap().is_empty());
+fn legacy_stores_skip_retired_operations_without_migration() {
+    let (dir, mut w) = fresh();
+    let path = dir.path().join("discoveries.db");
+    w.reader
+        .conn
+        .execute_batch(
+            "
+        PRAGMA user_version=1;
+        UPDATE discovery_schema_migrations SET version=1;
+        INSERT INTO write_requests(id,operation_json,receipt_json,created_at)
+        VALUES('000000000000000000000000000000ff','{\"kind\":\"retired\"}','{}',0);
+    ",
+        )
+        .unwrap();
+    established(&mut w);
+    drop(w);
+    let before = fs::read(&path).unwrap();
+    let r = Reader::open(&path).unwrap();
+    assert_eq!(r.schema_version().unwrap(), 1);
+    let first = r.actions(0, 1).unwrap();
+    assert_eq!(first[0].sequence, 2);
+    assert_eq!(r.actions(first[0].sequence, 1).unwrap()[0].sequence, 3);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    drop(r);
+    let mut writer = Writer::open_existing(&path).unwrap();
     apply(
-        &mut w,
-        Operation::EditChapter {
-            id: id(10),
-            expected_version: 1,
-            edit: ChapterEdit::Rename {
-                title: "My named season".into(),
-            },
-        },
+        &mut writer,
+        append(id(1), Some(id(2)), id(3), DiscoveryState::Established),
     );
-    apply(
-        &mut w,
-        Operation::EditChapter {
-            id: id(10),
-            expected_version: 2,
-            edit: ChapterEdit::Describe {
-                description: Some("Authored, not an analytical conclusion".into()),
-            },
-        },
-    );
-    apply(
-        &mut w,
-        Operation::EditChapter {
-            id: id(10),
-            expected_version: 3,
-            edit: ChapterEdit::SetStatus {
-                archived: true,
-                dismissed: true,
-            },
-        },
-    );
-    let c = w.read().chapter(&id(10)).unwrap().unwrap();
-    assert!(c.archived && c.dismissed);
-    assert_eq!(c.effective_title(), Some("My named season"));
-    assert_eq!(c.effective_bounds(), Some(&original()));
-    apply(
-        &mut w,
-        Operation::EditChapter {
-            id: id(10),
-            expected_version: 4,
-            edit: ChapterEdit::SetStatus {
-                archived: false,
-                dismissed: false,
-            },
-        },
-    );
-    assert!(!w.read().chapter(&id(10)).unwrap().unwrap().archived);
-    assert!(
-        w.apply(&WriteRequest {
-            id: id(100),
-            operation: Operation::EditChapter {
-                id: id(10),
-                expected_version: 5,
-                edit: ChapterEdit::ClearBounds
-            }
-        })
-        .is_err()
-    );
-    assert!(w.read().actions(0, 100).unwrap().iter().any(|a| matches!(
-        a.operation,
-        Operation::EditChapter {
-            edit: ChapterEdit::Rename { .. },
-            ..
-        }
-    )));
-    assert!(
-        w.reader
-            .conn
-            .execute(
-                "INSERT OR REPLACE INTO chapters SELECT * FROM chapters WHERE id=?1",
-                [id(10).as_str()]
-            )
-            .is_err()
-    );
+    assert_eq!(writer.read().schema_version().unwrap(), 1);
+    writer.read().verify_integrity().unwrap();
 }
+
 #[test]
 fn revisions_promote_demote_and_hide_without_replacing_identity_or_history() {
     let (_dir, mut w) = fresh();
@@ -379,106 +323,20 @@ fn revisions_promote_demote_and_hide_without_replacing_identity_or_history() {
     w.read().verify_integrity().unwrap();
 }
 #[test]
-fn user_dates_and_names_survive_new_automatic_suggestions_and_lost_support() {
-    let (_dir, mut w) = fresh();
-    established(&mut w);
-    apply(
-        &mut w,
-        Operation::CreateSuggestedChapter {
-            id: id(10),
-            generated_title: "Generated title".into(),
-            bounds: original(),
-            discovery_id: id(1),
-            revision_id: id(2),
-        },
-    );
-    let edited = bounds("2026-01-03", "2026-01-19");
-    apply(
-        &mut w,
-        Operation::EditChapter {
-            id: id(10),
-            expected_version: 1,
-            edit: ChapterEdit::SetBounds {
-                bounds: edited.clone(),
-            },
-        },
-    );
-    apply(
-        &mut w,
-        Operation::EditChapter {
-            id: id(10),
-            expected_version: 2,
-            edit: ChapterEdit::Rename {
-                title: "My chosen title".into(),
-            },
-        },
-    );
-    apply(
-        &mut w,
-        append(id(1), Some(id(2)), id(3), DiscoveryState::Established),
-    );
-    let suggestion = |v| Operation::UpdateSuggestion {
-        id: id(10),
-        expected_version: v,
-        generated_title: "Revised generated title".into(),
-        bounds: bounds("2026-01-07", "2026-01-21"),
-        revision_id: id(3),
-    };
-    assert_code(
-        w.apply(&WriteRequest {
-            id: id(100),
-            operation: suggestion(1),
-        })
-        .unwrap_err(),
-        RepositoryError::Conflict,
-    );
-    apply(&mut w, suggestion(3));
-    let c = w.read().chapter(&id(10)).unwrap().unwrap();
-    assert_eq!(c.effective_bounds(), Some(&edited));
-    assert_eq!(c.effective_title(), Some("My chosen title"));
-    assert_eq!(c.original_suggested_bounds, Some(original()));
-    assert_eq!(c.latest_revision, Some(id(3)));
-    apply(
-        &mut w,
-        append(id(1), Some(id(3)), id(4), DiscoveryState::Unsupported),
-    );
-    assert_eq!(
-        w.read()
-            .chapter(&id(10))
-            .unwrap()
-            .unwrap()
-            .effective_bounds(),
-        Some(&edited)
-    );
-    assert!(
-        w.apply(&WriteRequest {
-            id: id(101),
-            operation: Operation::CreateSuggestedChapter {
-                id: id(11),
-                generated_title: "Not stable".into(),
-                bounds: original(),
-                discovery_id: id(1),
-                revision_id: id(4)
-            }
-        })
-        .is_err()
-    );
-}
-#[test]
 fn exact_retries_replay_original_receipt_and_reused_ids_cannot_change_payload() {
     let (_dir, mut w) = fresh();
     let req = WriteRequest {
         id: id(100),
-        operation: user_chapter(10, original()),
+        operation: create_discovery(id(10)),
     };
     let first = w.apply(&req).unwrap();
     let replay = w.apply(&req).unwrap();
     assert!(!first.replayed && replay.replayed);
     assert_eq!(first.entity_id, replay.entity_id);
-    assert_eq!(w.read().chapters(None, 100).unwrap().len(), 1);
+    assert_eq!(w.read().discoveries(None, 100).unwrap().len(), 1);
     let changed = WriteRequest {
         id: req.id.clone(),
-        operation: user_chapter(11, original()),
+        operation: create_discovery(id(11)),
     };
     assert_code(
         w.apply(&changed).unwrap_err(),
@@ -486,48 +344,33 @@ fn exact_retries_replay_original_receipt_and_reused_ids_cannot_change_payload() 
     );
     apply(
         &mut w,
-        Operation::EditChapter {
-            id: id(10),
-            expected_version: 1,
-            edit: ChapterEdit::Rename {
-                title: "Later edit".into(),
-            },
-        },
+        append(id(10), None, id(12), DiscoveryState::Established),
     );
-    assert_eq!(w.apply(&req).unwrap().version, 1);
-    assert_eq!(w.read().chapter(&id(10)).unwrap().unwrap().version, 2);
+    assert_eq!(w.apply(&req).unwrap().version, first.version);
+    assert_eq!(w.read().discovery(&id(10)).unwrap().unwrap().version, 1);
     assert_eq!(w.read().actions(0, 100).unwrap().len(), 2);
 }
 #[test]
 fn two_writers_detect_stale_user_and_analytical_updates() {
     let (dir, mut a) = fresh();
-    apply(&mut a, user_chapter(10, original()));
+    established(&mut a);
     let mut b = Writer::open_existing(&dir.path().join("discoveries.db")).unwrap();
-    apply(
-        &mut a,
-        Operation::EditChapter {
-            id: id(10),
-            expected_version: 1,
-            edit: ChapterEdit::Rename {
-                title: "Writer A".into(),
-            },
-        },
-    );
+    let state = |hidden| Operation::SetDiscoveryUserState {
+        discovery_id: id(1),
+        expected_version: 0,
+        seen_revision: Some(id(2)),
+        hidden,
+        dismissed: false,
+    };
+    apply(&mut a, state(true));
     assert_code(
         b.apply(&WriteRequest {
             id: id(100),
-            operation: Operation::EditChapter {
-                id: id(10),
-                expected_version: 1,
-                edit: ChapterEdit::Rename {
-                    title: "Writer B".into(),
-                },
-            },
+            operation: state(false),
         })
         .unwrap_err(),
         RepositoryError::Conflict,
     );
-    established(&mut a);
     apply(
         &mut a,
         append(id(1), Some(id(2)), id(3), DiscoveryState::Established),
@@ -540,14 +383,7 @@ fn two_writers_detect_stale_user_and_analytical_updates() {
         .unwrap_err(),
         RepositoryError::Conflict,
     );
-    assert_eq!(
-        b.read()
-            .chapter(&id(10))
-            .unwrap()
-            .unwrap()
-            .effective_title(),
-        Some("Writer A")
-    );
+    assert!(b.read().user_state(&id(1)).unwrap().unwrap().hidden);
     assert!(b.read().revision(&id(4)).unwrap().is_none());
 }
 #[test]
@@ -631,10 +467,9 @@ fn corrections_and_identity_reclassification_preserve_original_evidence() {
     );
 }
 #[test]
-fn associations_and_seen_references_enforce_discovery_ownership() {
+fn seen_references_enforce_discovery_ownership() {
     let (_dir, mut w) = fresh();
     established(&mut w);
-    apply(&mut w, user_chapter(10, original()));
     let mut other = match create_discovery(id(20)) {
         Operation::CreateDiscovery { discovery } => discovery,
         _ => unreachable!(),
@@ -645,20 +480,6 @@ fn associations_and_seen_references_enforce_discovery_ownership() {
         &mut w,
         append(id(20), None, id(21), DiscoveryState::Tentative),
     );
-    assert!(
-        w.apply(&WriteRequest {
-            id: id(100),
-            operation: Operation::Associate {
-                chapter_id: id(10),
-                expected_version: 1,
-                discovery_id: id(1),
-                revision_id: Some(id(21)),
-                role: AssociationRole::Nested
-            }
-        })
-        .is_err()
-    );
-    assert_eq!(w.read().chapter(&id(10)).unwrap().unwrap().version, 1);
     assert!(
         w.apply(&WriteRequest {
             id: id(101),
@@ -672,49 +493,13 @@ fn associations_and_seen_references_enforce_discovery_ownership() {
         })
         .is_err()
     );
-    apply(
-        &mut w,
-        Operation::Associate {
-            chapter_id: id(10),
-            expected_version: 1,
-            discovery_id: id(1),
-            revision_id: Some(id(2)),
-            role: AssociationRole::Nested,
-        },
-    );
-    assert_eq!(
-        w.read().associations(&id(10), None, 100).unwrap()[0].discovery_id,
-        id(1)
-    );
-    apply(
-        &mut w,
-        Operation::Associate {
-            chapter_id: id(10),
-            expected_version: 2,
-            discovery_id: id(1),
-            revision_id: None,
-            role: AssociationRole::Supporting,
-        },
-    );
-    let first = w.read().associations(&id(10), None, 1).unwrap();
-    let cursor = AssociationCursor::from(&first[0]);
-    let next = w.read().associations(&id(10), Some(&cursor), 1).unwrap();
-    assert_eq!(first[0].role, AssociationRole::Nested);
-    assert_eq!(next[0].role, AssociationRole::Supporting);
-    assert!(
-        w.read()
-            .associations(&id(10), Some(&AssociationCursor::from(&next[0])), 1)
-            .unwrap()
-            .is_empty()
-    );
     w.read().verify_integrity().unwrap();
 }
 
 #[test]
-fn source_reconciliation_is_explicit_and_never_rewrites_chapters() {
+fn source_reconciliation_is_explicit_and_preserves_discovery_state() {
     let (_dir, mut w) = fresh();
     established(&mut w);
-    apply(&mut w, user_chapter(10, bounds("2025-01-01", "2026-12-31")));
     let r = w.read().revision(&id(2)).unwrap().unwrap();
     assert!(check_source(&r, &context()).references_match());
     let mut current = context();
@@ -770,14 +555,6 @@ fn source_reconciliation_is_explicit_and_never_rewrites_chapters() {
             .contains(&SourceIssue::UnknownDatasetIdentity)
     );
     assert_eq!(
-        w.read()
-            .chapter(&id(10))
-            .unwrap()
-            .unwrap()
-            .effective_bounds(),
-        Some(&bounds("2025-01-01", "2026-12-31"))
-    );
-    assert_eq!(
         w.read().discovery(&id(1)).unwrap().unwrap().state,
         DiscoveryState::Established
     );
@@ -790,25 +567,14 @@ fn backup_reads_committed_wal_and_restore_keeps_history_edits_and_requests() {
         &mut w,
         append(id(1), Some(id(2)), id(3), DiscoveryState::Established),
     );
-    apply(
-        &mut w,
-        Operation::SetDiscoveryUserState {
+    let req = WriteRequest {
+        id: id(100),
+        operation: Operation::SetDiscoveryUserState {
             discovery_id: id(1),
             expected_version: 0,
             seen_revision: Some(id(2)),
             hidden: true,
             dismissed: false,
-        },
-    );
-    apply(&mut w, user_chapter(10, original()));
-    let req = WriteRequest {
-        id: id(100),
-        operation: Operation::EditChapter {
-            id: id(10),
-            expected_version: 1,
-            edit: ChapterEdit::Rename {
-                title: "Restored title".into(),
-            },
         },
     };
     w.apply(&req).unwrap();
@@ -825,17 +591,17 @@ fn backup_reads_committed_wal_and_restore_keeps_history_edits_and_requests() {
         .conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
-    tx.execute("INSERT INTO chapters(id,origin,user_title,user_bounds,version,created_at) VALUES(?1,'user','Uncommitted',?2,1,0)",rusqlite::params![id(99).as_str(),serde_json::to_string(&original()).unwrap()]).unwrap();
+    tx.execute(
+        "UPDATE discovery_user_state SET hidden=0,version=version+1 WHERE discovery_id=?1",
+        [id(1).as_str()],
+    )
+    .unwrap();
     let archive = dir.path().join("backup.sqlite");
     reader.backup_to(&archive).unwrap();
     tx.rollback().unwrap();
     let backed = Reader::open(&archive).unwrap();
     backed.verify_integrity().unwrap();
-    assert!(backed.chapter(&id(99)).unwrap().is_none());
-    assert_eq!(
-        backed.chapter(&id(10)).unwrap().unwrap().effective_title(),
-        Some("Restored title")
-    );
+    assert!(backed.user_state(&id(1)).unwrap().unwrap().hidden);
     assert_eq!(backed.revisions(&id(1), 0, 100).unwrap().len(), 2);
     assert_eq!(
         backed
@@ -869,7 +635,15 @@ fn backup_reads_committed_wal_and_restore_keeps_history_edits_and_requests() {
             .issues
             .contains(&SourceIssue::MissingDataset)
     );
-    assert!(restored.writer.read().chapter(&id(10)).unwrap().is_some());
+    assert!(
+        restored
+            .writer
+            .read()
+            .user_state(&id(1))
+            .unwrap()
+            .unwrap()
+            .hidden
+    );
     let mut incompatible = context();
     incompatible.dataset = SourceDataset::Present {
         dataset_id: Some("wrong-id".into()),
@@ -930,7 +704,7 @@ fn writer_busy_wait_is_bounded_and_request_can_retry_after_lock_release() {
         .unwrap();
     let req = WriteRequest {
         id: id(100),
-        operation: user_chapter(10, original()),
+        operation: create_discovery(id(10)),
     };
     let start = std::time::Instant::now();
     let error = b.apply(&req).unwrap_err();
@@ -946,20 +720,8 @@ fn input_constraints_cursors_and_stable_signature_are_enforced() {
     let (_dir, mut w) = fresh();
     assert!(Id::try_from("not-an-id".to_owned()).is_err());
     assert!(serde_json::from_str::<Id>("\"bad\"").is_err());
-    assert!(
-        w.apply(&WriteRequest {
-            id: id(100),
-            operation: user_chapter(10, bounds("2026-02-30", "2026-03-02"))
-        })
-        .is_err()
-    );
-    assert!(
-        w.apply(&WriteRequest {
-            id: id(101),
-            operation: user_chapter(10, bounds("2026-02-02", "2026-02-01"))
-        })
-        .is_err()
-    );
+    assert!(bounds("2026-02-30", "2026-03-02").validate().is_err());
+    assert!(bounds("2026-02-02", "2026-02-01").validate().is_err());
     apply(&mut w, create_discovery(id(1)));
     assert!(
         w.apply(&WriteRequest {
@@ -969,20 +731,22 @@ fn input_constraints_cursors_and_stable_signature_are_enforced() {
         .is_err()
     );
     assert!(w.read().discovery(&id(2)).unwrap().is_none());
-    assert!(w.read().chapters(None, 0).is_err());
+    assert!(w.read().discoveries(None, 0).is_err());
     assert!(w.read().discoveries(None, MAX_PAGE_SIZE + 1).is_err());
     assert_eq!(w.read().actions(0, 1).unwrap().len(), 1);
     let huge = WriteRequest {
         id: id(103),
-        operation: Operation::CreateUserChapter {
-            id: id(10),
-            title: "x".repeat(MAX_REQUEST_BYTES),
-            description: None,
-            bounds: original(),
+        operation: Operation::CreateDiscovery {
+            discovery: NewDiscovery {
+                id: id(10),
+                analytical_family: "fixture".into(),
+                semantic_signature: "x".repeat(MAX_REQUEST_BYTES),
+                subjects: vec![subject("fixture")],
+            },
         },
     };
     assert!(w.apply(&huge).is_err());
-    assert!(w.read().chapter(&id(10)).unwrap().is_none());
+    assert!(w.read().discovery(&id(10)).unwrap().is_none());
     let mut deep = json!(0);
     for _ in 0..140 {
         deep = json!({"nested": deep});
@@ -1028,8 +792,8 @@ fn crash_worker() {
     )
     .unwrap();
     tx.execute(
-        "UPDATE chapters SET user_title='Uncommitted rename',version=2 WHERE id=?1",
-        [id(10).as_str()],
+        "UPDATE discovery_user_state SET hidden=1,version=version+1 WHERE discovery_id=?1",
+        [id(1).as_str()],
     )
     .unwrap();
     let op = append(id(1), Some(id(2)), id(3), DiscoveryState::Established);
@@ -1071,7 +835,6 @@ fn killed_writer_recovers_previous_committed_revision_and_allows_retry() {
     }
     let (dir, mut w) = fresh();
     established(&mut w);
-    apply(&mut w, user_chapter(10, original()));
     let mut child = Guard(
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "discovery::tests::crash_worker", "--nocapture"])
@@ -1120,16 +883,8 @@ fn killed_writer_recovers_previous_committed_revision_and_allows_retry() {
         Some(id(2))
     );
     assert!(recovered.read().revision(&id(3)).unwrap().is_none());
-    assert_eq!(
-        recovered
-            .read()
-            .chapter(&id(10))
-            .unwrap()
-            .unwrap()
-            .effective_title(),
-        Some("User chapter 10")
-    );
-    assert_eq!(recovered.read().actions(0, 100).unwrap().len(), 3);
+    assert!(!recovered.read().user_state(&id(1)).unwrap().unwrap().hidden);
+    assert_eq!(recovered.read().actions(0, 100).unwrap().len(), 2);
     let retry = WriteRequest {
         id: id(100),
         operation: append(id(1), Some(id(2)), id(3), DiscoveryState::Established),
@@ -1253,12 +1008,9 @@ fn reason_assertions_require_citations_and_user_state_conflicts_are_detected() {
     }
     assert_eq!(w.read().revisions(&id(1), 0, 100).unwrap().len(), 5);
     assert!(w.read().user_state(&id(1)).unwrap().unwrap().hidden);
-    assert!(
-        serde_json::from_value::<ChapterEdit>(
-            json!({"kind":"rename","title":"x","unexpected":true})
-        )
-        .is_err()
-    );
+    let mut malformed = serde_json::to_value(create_discovery(id(10))).unwrap();
+    malformed["unexpected"] = json!(true);
+    assert!(serde_json::from_value::<Operation>(malformed).is_err());
     assert!(w.read().revisions(&id(1), -1, 100).is_err());
     assert!(w.read().actions(-1, 100).is_err());
 }

@@ -40,13 +40,16 @@ PAYLOAD = (
     "desktop/preferences.py",
     "desktop/reports.py",
     "desktop/settings_panel.py",
+    "desktop/shelf.py",
     "desktop/main.py",
     "desktop/motion.py",
+    "desktop/glass.py",
     "desktop/record.py",
     "desktop/replay.py",
     "desktop/sky.py",
     "desktop/theme.py",
     "desktop/timeline.py",
+    "desktop/transport.py",
     "desktop/views.py",
 )
 

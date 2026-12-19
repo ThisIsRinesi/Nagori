@@ -1,6 +1,7 @@
 """Optional local wallpaper palettes. No wallpaper daemon or shell commands required."""
 
 import colorsys
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,8 @@ try:
 except ImportError:  # Python 3.10 can still read JSON palettes.
     tomllib = None
 
-from PySide6.QtGui import QFont, QColor
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont, QColor, QRadialGradient
 
 MONO = "Adwaita Mono"
 DEFAULT = (
@@ -61,6 +63,16 @@ def alpha(color, opacity):
     return value
 
 
+def glow(p, at, radius, tint, power):
+    light = QRadialGradient(at, radius)
+    light.setColorAt(0, alpha(tint, power))
+    light.setColorAt(0.44, alpha(tint, power // 3))
+    light.setColorAt(1, alpha(tint, 0))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(light)
+    p.drawEllipse(at, radius, radius)
+
+
 def luminance(color):
     def linear(c):
         return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
@@ -82,6 +94,12 @@ def readable(color, bg):
         if contrast(value, bg) >= 4.5:
             return value
     return end
+
+
+@lru_cache(maxsize=64)
+def lit_tint(color):
+    """The glass and vinyl have dark backings even on light wallpapers."""
+    return readable(color, "#14101e")
 
 
 def make_palette(name, bg, fg, candidates):

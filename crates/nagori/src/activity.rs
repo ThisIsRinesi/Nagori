@@ -45,18 +45,6 @@ pub struct DailyActivity {
     pub focused_seconds: i64,
 }
 #[derive(Debug, Clone, Serialize, Default)]
-pub struct ChapterActivity {
-    pub kind: String,
-    pub key: String,
-    pub label: String,
-    pub focused_seconds: i64,
-}
-#[derive(Debug, Clone, Serialize, Default)]
-pub struct ActivityChapter {
-    pub date: String,
-    pub activities: Vec<ChapterActivity>,
-}
-#[derive(Debug, Clone, Serialize, Default)]
 pub struct ActivityAnalytics {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub timeline: Vec<ActivitySpan>,
@@ -78,7 +66,6 @@ pub struct ActivityAnalytics {
     pub insights: Vec<Insight>,
     pub predictions: Vec<crate::insights::Prediction>,
     pub daily: Vec<ActivityDay>,
-    pub chapters: Vec<ActivityChapter>,
     pub heatmap: Vec<FocusHeatCell>,
     pub browser_domains_enabled: bool,
     pub unattributed_browser_seconds: i64,
@@ -412,7 +399,6 @@ pub(crate) fn analyze_context(
     }
     let mut daily = BTreeMap::<String, i64>::new();
     let mut heat = BTreeMap::<(u32, u32), i64>::new();
-    let mut chapters = BTreeMap::<String, BTreeMap<(String, String, String), i64>>::new();
     for ((kind, key), mut intervals) in grouped {
         intervals.sort_by_key(|i| i.start);
         let label = if kind == "app" {
@@ -435,13 +421,6 @@ pub(crate) fn analyze_context(
                 seconds += b - a;
                 slots(a, b, |date, w, h, amount| {
                     days.insert(date.clone());
-                    if selector.is_some() || kind == "app" {
-                        *chapters
-                            .entry(format!("{}-01", &date[..7]))
-                            .or_default()
-                            .entry((kind.to_string(), key.clone(), label.clone()))
-                            .or_default() += amount;
-                    }
                     if charts && (selector.is_some() || kind == "app") {
                         *daily.entry(date).or_default() += amount;
                         *heat.entry((w, h)).or_default() += amount;
@@ -509,26 +488,6 @@ pub(crate) fn analyze_context(
             .cmp(&b.expected_start)
             .then(a.id.cmp(&b.id))
     });
-    output.chapters = chapters
-        .into_iter()
-        .map(|(date, entries)| {
-            let mut activities: Vec<_> = entries
-                .into_iter()
-                .map(|((kind, key, label), focused_seconds)| ChapterActivity {
-                    kind,
-                    key,
-                    label,
-                    focused_seconds,
-                })
-                .collect();
-            activities.sort_by(|a, b| {
-                b.focused_seconds
-                    .cmp(&a.focused_seconds)
-                    .then(a.key.cmp(&b.key))
-            });
-            ActivityChapter { date, activities }
-        })
-        .collect();
     output.activities.sort_by(|a, b| {
         b.focused_seconds
             .cmp(&a.focused_seconds)
@@ -1397,7 +1356,7 @@ mod tests {
         assert_eq!(report.total_observed_seconds, 1800);
     }
     #[test]
-    fn lifetime_portrait_retains_old_days_and_monthly_app_changes() {
+    fn lifetime_portrait_retains_old_days_and_selected_activity() {
         let (_dir, storage) = fixture();
         let today = crate::clock::local_now().date_naive();
         let old_date = today - Duration::days(400);
@@ -1421,18 +1380,6 @@ mod tests {
             report.daily.iter().map(|d| d.focused_seconds).sum::<i64>(),
             5400
         );
-        let chapters = &report.activity_analytics.chapters;
-        assert_eq!(chapters.len(), 2);
-        assert_eq!(chapters[0].activities[0].key, "editor");
-        assert_eq!(chapters[1].activities[0].key, "music");
-        assert_eq!(
-            chapters
-                .iter()
-                .flat_map(|c| &c.activities)
-                .map(|a| a.focused_seconds)
-                .sum::<i64>(),
-            5400
-        );
         let selected = crate::report::activity_detail(
             &storage,
             &mut SteamResolver::default(),
@@ -1443,7 +1390,7 @@ mod tests {
             "editor",
         )
         .unwrap();
-        assert_eq!(selected.chapters.len(), 1);
-        assert_eq!(selected.chapters[0].activities[0].focused_seconds, 1800);
+        assert_eq!(selected.activities.len(), 1);
+        assert_eq!(selected.activities[0].focused_seconds, 1800);
     }
 }

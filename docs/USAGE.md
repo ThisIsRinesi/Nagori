@@ -18,14 +18,20 @@ The user service `nagorid.service` waits for a Hyprland session and starts the c
 
 Run `./nagori` to see today, or supply `--date YYYY-MM-DD` for a previous local day. Day, Week, Month and Year span 1, 7, 30 and 365 local dates respectively. Today ends at report time. Use the arrows or Alt+Left and Alt+Right to step by a whole period.
 
+### Browse the shelf
+
+The shelf below each graph shows up to five recorded periods, or three in a narrow window. Changing Day, Week, Month or Year changes the shelf to match. Each miniature uses that period’s activity and shows total focused time across visible apps. Hover for the full date range. The shelf checks up to eight nearby periods and skips those without visible focus. The date arrows still move one period at a time, including through gaps.
+
+Select a miniature to open that period in the same view. The underline marks your current period. Use the clock beside the period menu to see the timeline, coverage and playback hints. Press **T** to switch between the shelf and timeline without changing your place. Memories has its own navigation. Presentation mode hides the shelf and uses the anonymous timeline.
+
 ### Travel through time
 
 Click the date or press **Ctrl+G**. Each ring represents a day. The arcs divide focused time between applications, and a thicker ring means more focus time relative to the busiest day in the month. A dotted circle marks a day with no coverage. An empty solid disc means the tracker observed the day but there was no matching focus. Hover a date to see its duration and leading app.
 
 - Type part of an application name to filter the rings. With Zen attribution enabled you can also search recorded domains. Press Enter in the search field to open the first match. **Surprise me** chooses a random day with matching activity in the displayed month.
 - Use the arrow keys in the day grid, Enter to open a date, Page Up or Page Down to change months, and Escape to close. Scroll over the grid to change months.
-- Drag or scroll over the header date to step through the current period. In a longer period, click the timeline to open a day. Double-click in Replay or Bloom, where a single click seeks instead. Press **Alt+Up** to return to the previous range.
-- The viewer preloads adjacent days in memory. It caches up to nine day reports within 8 MiB, with a 15-second lifetime for today and five minutes for past days. F5 clears the cache and rereads the report. Switching Zen attribution clears the cache as well.
+- Drag or scroll over the header date to step through the current period. In a longer period, click the timeline to open a day. Double-click in Replay, Night Sky or Bloom, where a single click seeks instead. Press **Alt+Up** to return to the previous range.
+- The viewer preloads nearby periods in memory. It caches up to nine raw reports within 8 MiB, with a 15-second lifetime for ranges ending today and five minutes for past ranges. F5 clears the cache and rereads the report. Switching Zen attribution clears the cache as well.
 
 ### Settings
 
@@ -41,22 +47,25 @@ The report filter uses normalized app classes in `[display].hidden_apps` in the 
 
 ### Viewer preferences
 
-The viewer stores the opening view, last selected tab, Zen attribution, wallpaper palette mode and reduced-motion setting in `$XDG_CONFIG_HOME/nagori/viewer.json`. It writes that file atomically with owner-only permissions. It stores no dates, queries, app names or sites there. Launch flags apply to that session. A custom database or collector configuration path isolates the viewer from normal preferences. System reduced motion takes priority.
+The viewer stores the opening view, last selected tab, Mosaic layout, Zen attribution, wallpaper palette mode and reduced-motion setting in `$XDG_CONFIG_HOME/nagori/viewer.json`. It writes that file atomically with owner-only permissions. It stores no dates, queries, app names or sites there. Launch flags apply to that session. A custom database or collector configuration path isolates the viewer from normal preferences. System reduced motion takes priority.
 
-Colors follow familiar apps within the session as their rankings change, subject to the available palette. Moving between Replay and Bloom carries the timeline position and pause state. In a gap Replay seeks to the next recorded visit where possible. Other graphs retain the timeline marker while you explore the same selection. Continuous motion follows the display refresh rate up to 144 Hz and pauses when the window is hidden or Qt reports it is no longer exposed.
+Colors follow familiar apps within the session as their rankings change, subject to the available palette. Replay, Night Sky and Bloom share previous, play and next buttons. Switching between them carries the timeline position and pause state. The dot on the timeline takes the active app’s color. In a gap Replay seeks to the next recorded visit where possible. Other graphs retain the timeline marker while you explore the same selection. Continuous motion follows the display refresh rate up to 144 Hz and pauses when the window is hidden or Qt reports it is no longer exposed.
 
 ## Choose a view
 
 Use the selector above the graph. Keys 1–6 switch graphs while keeping the period and selected application. Key 7 opens Memories for the year ending on the last date in that period. Replay opens on first launch. Use the view name to start elsewhere, for example `./nagori --view connections`.
 
-The tabs stay above the scrolling content. On narrow tiles they show icons, with names and shortcuts on hover. Follow an app’s color as ribbons carry it into the next view, including the rings of Replay. When entering Bloom, the ribbons narrow along the growing stems before the petals open. The moving shapes illustrate the transition. Read proportions from the settled graph. Switching again blends the visible frame into your latest choice.
+The tabs stay above the scrolling content. On narrow tiles they show icons, with names and shortcuts on hover. Follow an app’s color as ribbons carry it into the next view, including the panes in Mosaic and the grooves in Replay. When entering Bloom, the ribbons narrow along the growing stems before the petals open. The moving shapes illustrate the transition. Read proportions from the settled graph. Switching again blends the visible frame into your latest choice.
 
 **1 · Connections** maps focused time to arcs. Read each app's name and duration beside its arc. On narrow tiles the labels move below the circle. The lines connecting two arcs show direct switches between the two apps.
 
 - Hover an app to reveal its most frequent next destination. Click to isolate it. The totals change to its focus time and switches out.
 - While one app is selected, hover a second. The right arrow counts switches from the selection to the hovered app. The left arrow counts switches back. Press Escape or click the selection again to clear it.
 
-**2 · Mosaic** gives each application a tile proportional to its share of focused time, before spacing. Hover a small tile to see its full name and duration. The contours inside larger tiles show when the app was active, scaled to its own peak. When several intervals share one point it displays their maximum.
+**2 · Mosaic** compares shares of focused time. Choose **Tiles** or **Stained Glass** between the totals. Nagori remembers your choice. Switching layouts keeps the period and selected app. Click an app to isolate it. Click it again or press Escape to clear the selection.
+
+- **Tiles** sizes each tile by the app’s share before spacing. Hover a small tile to read its full name and duration. The contours inside larger tiles show when the app was active, scaled to its own peak.
+- **Stained Glass** fills the window with colored panes. Each app’s share of focus time determines its area. Within it, each piece represents one active timeline interval, sized by the time spent in that interval. Light moves through the pieces in time order, then settles. Hover a piece to see its time and duration, or move along the timeline to light up the matching pieces. Use **Ctrl+K** to select a tiny region by name.
 
 **3 · Rhythm** plots each application's focus on a shared time axis and vertical scale. Move across a row to see all app durations for the same interval. A shaded stretch with dashes means there is no tracking coverage. Peak focus shows the largest bin total for all apps or for the current selection. The curves interpolate between bin centres.
 
@@ -73,14 +82,19 @@ When only summaries are available, including Week, Month and Year, stars in the 
 - Hover a petal to see its time, name and duration. Click to isolate the app. Click again or press Escape to return to the bouquet.
 - Reduced motion opens the full bouquet and stops all ambient movement. Scrubbing and stepping still work. P switches between the buds and the full bouquet. Start here with `./nagori --view bloom`.
 
-**6 · Replay** turns the selected period into a silent record. The oldest visit sits at the outer edge. The needle moves inward, then loops back to the beginning. Each app gives the centre label its pattern and color. The icon comes from the desktop theme when available, with the app’s initial as a fallback.
+**6 · Replay** plays the selected period as a silent vinyl record. The oldest visit sits at the outer edge. Wider grooves represent longer visits. The label’s color and pattern follow the current app.
 
-- Click the label or press P to play or pause. Left and Right step between visits. Press R or click the die to surprise yourself.
-- Drag across the grooves to move through the queue. Drag the progress bar to move within a visit. Click the ribbon timeline below to jump to a time. A gap advances to the next available visit when possible.
-- Click the current app's name to play only its appearances. Click it again or press Escape to return to all apps. On larger tiles, select a row in Up next to skip ahead.
-- Reduce motion stops rotation and autoplay. The controls still let you step through the record.
+- Drag across the grooves to seek, or click the center label to play or pause.
+- Press **P** to play or pause. Left and Right step between visits. Press **R** or click the die for a random moment.
+- Use the speed menu beside the visit count to choose **0.5×**, **1×** or **2×**. Your place stays the same. Speed applies to Replay for this session.
+- When there’s room, **Moments to revisit** keeps up to three visits in place as the record plays. Nagori picks the longest visit to each app, keeps the longest of those and lists them in time order. When following one app, you see its longest visits. Click a row to return to that moment.
+- Drag the progress bar to move within a visit. Press **T** to show the timeline and click it to jump to a time. A gap advances to the next available visit when possible.
+- Click the current app’s name to play only its appearances. Click it again or press Escape to return to all apps.
+- Reduce motion stops autoplay, rotation and transitions. Use the buttons or keyboard to step through visits.
 
-Day follows recorded foreground visits in order. Adjacent intervals for the same app merge. Gaps, pauses and idle stretches without a foreground app are skipped. Playback compresses each visit to roughly 1.5–7 seconds. Each visit gets an equal share of the record radius. Read the displayed timestamps and the timeline for actual time.
+Day follows recorded foreground visits in order and loops at the end. Adjacent intervals for the same app merge. Playback skips gaps, pauses and idle stretches without a foreground app. Captions point out first visits and returns. They describe a switch only when the two visits touch in the recording.
+
+At **1×**, a one-second glance plays for four seconds, a minute for about eight seconds and half an hour for about 29 seconds. Longer stays always get more time. Groove widths and displayed durations use the original times. Very brief visits can be smaller than a pixel, so use the arrow keys to reach them individually.
 
 Week, Month and Year play highlights. Each interval with activity features the app with the most recorded foreground seconds in that interval. When an app is selected, only intervals containing that app play. The displayed duration is its time within the interval. The same highlight mode works with older day reports lacking visits.
 
@@ -143,9 +157,11 @@ Settings shows the current palette source. Uncheck **Wallpaper colors** to use t
 ## Shared controls
 
 - Click an app in a graph to focus on it. Click again or press Escape to clear the selection.
-- Hover an app in a graph to highlight its color on the timeline. While an app is selected, the timeline stays on that app.
+- Use **T** or the clock to switch between the shelf and the timeline. Hover an app in a graph to highlight its color on the timeline. While an app is selected, the timeline stays on that app.
 - Press Ctrl+K or click the app selector where available for the full application list. Hover a menu entry for open time.
-- The timeline below the graph stacks colored ribbons by application. Their combined thickness at each interval's centre shows focus relative to the busiest interval. A solid grey line marks missing coverage. Hover to see the total and leading contributors. Select an app to isolate its ribbon. In longer periods, click an interval to open its starting date. Night Sky, Bloom and Replay use a double-click and reserve dragging for seeking.
+- Each tall clock tick takes the color of the leading app or group in that interval. In Day, each hour takes the same width, including gaps.
+- Dots mark untracked intervals. Short grey ticks show recorded time with no focus in the current selection. The period total also counts missing time in partially recorded intervals.
+- Hover to see the total and leading contributors. The readout stays on that interval while Replay continues. Select an app to isolate its ticks. In longer periods, click an interval to open its starting date. Night Sky, Bloom and Replay use a double-click and reserve dragging for seeking.
 - Moving highlights indicate switch direction in Connections. Press Space or choose Reduce motion in Settings to make graph, selector and total changes immediate. This also stops any animation already in progress. Launch with `--reduce-motion` to keep motion off. All counts and comparisons remain available.
 - F5 reloads. Current ranges refresh about once per minute. When a read fails, the viewer retries after 5, 10, 20, 40 and then 60 seconds while in view. A successful read resets the delay. Settings includes a shortcut back to today.
 
