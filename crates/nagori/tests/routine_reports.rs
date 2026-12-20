@@ -1,4 +1,3 @@
-use chrono::{Duration, Local};
 use nagori::{
     activity::midnight,
     config::Config,
@@ -12,8 +11,8 @@ fn recent_game_routine_reaches_overview_and_detail_with_identical_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config::default();
     let mut storage = Storage::open(Some(&dir.path().join("routine.db")), &config).unwrap();
-    let today = Local::now().date_naive();
-    let from = midnight(today - Duration::days(56)).unwrap();
+    let today = jiff::ZonedDateTime::now().date();
+    let from = midnight(today - jiff::Span::new().days(56)).unwrap();
     let end = midnight(today).unwrap();
     let run = storage.start_daemon_run(from).unwrap();
     storage.finish_daemon_run(run.run_id, end).unwrap();
@@ -29,7 +28,7 @@ fn recent_game_routine_reaches_overview_and_detail_with_identical_evidence() {
         (2, 1181),
         (1, 1196),
     ] {
-        let start = midnight(today - Duration::days(ago)).unwrap() + minute * 60;
+        let start = midnight(today - jiff::Span::new().days(ago)).unwrap() + minute * 60;
         let id = storage
             .start_interval(IntervalKind::Focused, "Slay the Spire 2", None, None, start)
             .unwrap();
@@ -80,14 +79,14 @@ fn overview_diversifies_before_limiting_routines() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config::default();
     let mut storage = Storage::open(Some(&dir.path().join("diverse.db")), &config).unwrap();
-    let today = Local::now().date_naive();
-    let from = midnight(today - Duration::days(56)).unwrap();
+    let today = jiff::ZonedDateTime::now().date();
+    let from = midnight(today - jiff::Span::new().days(56)).unwrap();
     let end = midnight(today).unwrap();
     let run = storage.start_daemon_run(from).unwrap();
     storage.finish_daemon_run(run.run_id, end).unwrap();
     for day in 1..=56 {
         for app in 0..14 {
-            let start = midnight(today - Duration::days(day)).unwrap() + app * 3600 + 600;
+            let start = midnight(today - jiff::Span::new().days(day)).unwrap() + app * 3600 + 600;
             let id = storage
                 .start_interval(
                     IntervalKind::Focused,

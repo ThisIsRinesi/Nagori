@@ -1,4 +1,5 @@
-use chrono::DateTime;
+use std::str::FromStr;
+
 use nagori::{
     config::Config,
     storage::{IntervalKind, Storage},
@@ -32,7 +33,7 @@ fn json(out: Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 fn timestamp(s: &str) -> i64 {
-    DateTime::parse_from_rfc3339(s).unwrap().timestamp()
+    jiff::Timestamp::from_str(s).unwrap().as_second()
 }
 
 #[test]
@@ -79,11 +80,10 @@ fn dst_days_are_23_and_25_hours_and_focus_partitions_at_midnight() {
         assert_eq!(r["report"]["timezone"], "America/New_York");
         // Reconcile the unmodified ordinary report on precisely the same local day.
         let current = json(cli(dir.path(), &["widget-summary"], "America/New_York"));
-        let today =
-            chrono::NaiveDate::parse_from_str(current["today_key"].as_str().unwrap(), "%Y-%m-%d")
-                .unwrap();
-        let selected = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
-        let offset = (selected - today).num_days().to_string();
+        let today = jiff::civil::Date::strptime("%Y-%m-%d", current["today_key"].as_str().unwrap())
+            .unwrap();
+        let selected = jiff::civil::Date::strptime("%Y-%m-%d", date).unwrap();
+        let offset = (selected - today).get_days().to_string();
         let reference = json(cli(
             dir.path(),
             &[

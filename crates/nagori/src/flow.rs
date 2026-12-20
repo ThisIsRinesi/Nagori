@@ -10,7 +10,7 @@ use crate::{
     storage::{FocusedIntervalMetadata, IntervalKind, Storage, TimelineInterval},
 };
 use anyhow::{Context, Result, ensure};
-use chrono::{Days, NaiveDate};
+use jiff::civil::Date;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 
@@ -25,7 +25,7 @@ pub struct Flow {
     switches: Vec<(usize, usize, u64)>,
     // One day only. App index and the half-open span of an observed foreground visit.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    visits: Vec<(usize, i64, i64)>,
+    visits: Vec<Visit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     zen_sites: Option<&'static str>,
 }
@@ -45,12 +45,7 @@ struct App {
     focus: Vec<i64>,
 }
 
-pub fn report(
-    storage: &Storage,
-    config: &Config,
-    from: NaiveDate,
-    through: NaiveDate,
-) -> Result<Flow> {
+pub fn report(storage: &Storage, config: &Config, from: Date, through: Date) -> Result<Flow> {
     report_with_sites(storage, config, from, through, false)
 }
 
@@ -93,34 +88,115 @@ fn zen_intervals(
         .collect())
 }
 
+#[derive(Clone, Copy, Debug, Default, clap::Args)]
+pub struct ViewOptions {
+    /// Replace attributed Zen foreground time with recorded site domains.
+    #[arg(long)]
+    pub zen_sites: bool,
+    /// Count app switches under three seconds toward the preceding settled app.
+    #[arg(long)]
+    pub smooth_switches: bool,
+}
+
 pub fn report_with_sites(
     storage: &Storage,
     config: &Config,
-    from: NaiveDate,
-    through: NaiveDate,
+    from: Date,
+    through: Date,
     zen_sites: bool,
 ) -> Result<Flow> {
-    collect(storage, config, from, through, zen_sites, false)
+    report_with_options(
+        storage,
+        config,
+        from,
+        through,
+        ViewOptions {
+            zen_sites,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn report_with_options(
+    storage: &Storage,
+    config: &Config,
+    from: Date,
+    through: Date,
+    options: ViewOptions,
+) -> Result<Flow> {
+    collect(storage, config, from, through, options, false)
+}
+
+type Visit = (usize, i64, i64);
+
+fn push_visit(visits: &mut Vec<Visit>, app: usize, start: i64, end: i64) {
+    if let Some((prev, _, until)) = visits.last_mut()
+        && *prev == app
+        && *until == start
+    {
+        *until = end;
+    } else {
+        visits.push((app, start, end));
+    }
+}
+
+// Start from complete, canonical visits so title changes and bin boundaries
+// cannot turn a sustained visit into a series of short ones.
+fn smooth_visits(visits: &[Visit], apps: &[App], day_ends: &[i64]) -> Vec<Visit> {
+    const MIN_STAY: i64 = 3;
+    let mut output = Vec::new();
+    let mut day = 0;
+    let mut settled = None;
+    let mut last_end = None;
+    for &(id, mut start, end) in visits {
+        while start < end {
+            // Restart at local midnight so a day has the same attribution
+            // viewed on its own, in a longer period, or in Memories.
+            while day_ends[day] <= start {
+                day += 1;
+                settled = None;
+            }
+            let stop = end.min(day_ends[day]);
+            if last_end != Some(start) {
+                settled = None;
+            }
+            // Website rows have no app open time. Never infer extra site
+            // activity or hide a recorded change of domain.
+            if apps[id].open.is_none() {
+                settled = None;
+            } else if stop - start >= MIN_STAY {
+                settled = Some(id);
+            }
+            push_visit(&mut output, settled.unwrap_or(id), start, stop);
+            last_end = Some(stop);
+            start = stop;
+        }
+    }
+    output
 }
 
 fn collect(
     storage: &Storage,
     config: &Config,
-    from: NaiveDate,
-    through: NaiveDate,
-    zen_sites: bool,
+    from: Date,
+    through: Date,
+    options: ViewOptions,
     for_memories: bool,
 ) -> Result<Flow> {
+    let ViewOptions {
+        zen_sites,
+        smooth_switches,
+    } = options;
     storage.read_snapshot(|| {
-        let days = (through - from).num_days() + 1;
+        let days = (through - from).get_days() + 1;
         ensure!(
             (1..=if for_memories { 367 } else { 366 }).contains(&days)
-                && through <= clock::local_now().date_naive(),
+                && through <= clock::local_now().date(),
             "Choose up to 366 dates ending today or earlier"
         );
         let start = activity::midnight(from)?;
         let now = clock::unix_now();
-        let end = activity::midnight(through.succ_opt().context("invalid date")?)?.min(now);
+        let end = activity::midnight(through.tomorrow().context("invalid date")?)?.min(now);
         let timeline = storage.timeline_between(start, end)?;
         let coverage = Coverage::new(
             storage.observation_windows_with_timeline(
@@ -147,10 +223,12 @@ fn collect(
         };
         let mut site_keys = HashMap::new();
         let mut bins = Vec::new();
+        let mut day_ends = Vec::new();
+        let mut at = start;
         for offset in 0..days {
-            let day = from + Days::new(offset as u64);
-            let mut at = activity::midnight(day)?;
-            let stop = activity::midnight(day.succ_opt().context("invalid day")?)?.min(end);
+            let day = from + jiff::Span::new().days(offset);
+            let stop = activity::midnight(day.tomorrow().context("invalid day")?)?.min(end);
+            day_ends.push(stop);
             let step = match days {
                 1 => 600,
                 2..=7 => 3 * 3600,
@@ -169,9 +247,7 @@ fn collect(
         let mut steam = SteamResolver::default();
         let mut keys = HashMap::new();
         let mut apps: Vec<App> = Vec::new();
-        let mut switches = BTreeMap::new();
-        let mut visits: Vec<(usize, i64, i64)> = Vec::new();
-        let mut previous = None;
+        let mut visits = Vec::new();
         let mut last_end = start;
         for span in timeline {
             if span.ended_at <= span.started_at {
@@ -239,36 +315,40 @@ fn collect(
                         });
                     }
                     ensure!(at >= last_end, "Overlapping foreground history");
-                    if days == 1 || for_memories {
-                        if let Some((app, _, end)) = visits.last_mut()
-                            && *app == index
-                            && *end == at
-                        {
-                            *end = stop;
-                        } else {
-                            visits.push((index, at, stop));
-                        }
-                    }
-                    if !for_memories
-                        && at == last_end
-                        && let Some(origin) = previous
-                        && origin != index
-                    {
-                        *switches.entry((origin, index)).or_insert(0) += 1;
-                    }
-                    previous = Some(index);
+                    push_visit(&mut visits, index, at, stop);
                     last_end = stop;
-                    let mut bin = bins.partition_point(|bucket| bucket.end <= at);
-                    while at < stop {
-                        let next = stop.min(bins[bin].end);
-                        apps[index].focus[bin] += next - at;
-                        at = next;
-                        if next == bins[bin].end {
-                            bin += 1;
-                        }
-                    }
+                    at = stop;
                 }
             }
+        }
+
+        if smooth_switches {
+            visits = smooth_visits(&visits, &apps, &day_ends);
+        }
+        // Every graph, including aggregate periods, uses the same visits.
+        let mut switches = BTreeMap::new();
+        if !for_memories {
+            for pair in visits.windows(2) {
+                let (origin, _, end) = pair[0];
+                let (destination, start, _) = pair[1];
+                if end == start && origin != destination {
+                    *switches.entry((origin, destination)).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut bin = 0;
+        for &(index, mut at, stop) in &visits {
+            while at < stop {
+                while bins[bin].end <= at {
+                    bin += 1;
+                }
+                let next = stop.min(bins[bin].end);
+                apps[index].focus[bin] += next - at;
+                at = next;
+            }
+        }
+        if days > 1 && !for_memories {
+            visits = Vec::new();
         }
         let switches = switches
             .into_iter()
@@ -302,7 +382,7 @@ mod tests {
         let path = temp.path().join("history.db");
         let mut config = Config::default();
         let mut writer = Storage::open(Some(&path), &config)?;
-        let date = clock::local_now().date_naive() - Days::new(2);
+        let date = clock::local_now().date() - jiff::Span::new().days(2);
         let start = activity::midnight(date)?;
         let run = writer.start_daemon_run(start)?;
         writer.finish_daemon_run(run.run_id, start + 1200)?;
@@ -372,7 +452,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let db = dir.path().join("history.db");
         let path = dir.path().join("config.toml");
-        let date = clock::local_now().date_naive() - Days::new(2);
+        let date = clock::local_now().date() - jiff::Span::new().days(2);
         let start = activity::midnight(date)?;
         let revision = crate::settings::read(&path)?["revision"].clone();
         let patch = serde_json::json!({"revision":revision,"hidden_apps":["Zen-Bin","ZEN"]});
@@ -435,7 +515,7 @@ mod tests {
         let config = Config::default();
         let path = temp.path().join("history.db");
         let mut writer = Storage::open(Some(&path), &config)?;
-        let date = clock::local_now().date_naive() - Days::new(2);
+        let date = clock::local_now().date() - jiff::Span::new().days(2);
         let start = activity::midnight(date)?;
         let run = writer.start_daemon_run(start)?;
         writer.finish_daemon_run(run.run_id, start + 1200)?;
@@ -473,11 +553,120 @@ mod tests {
             ]
         );
         assert!(
-            report(&reader, &config, date, date + Days::new(1))?
+            report(&reader, &config, date, date + jiff::Span::new().days(1))?
                 .visits
                 .is_empty()
         );
-        assert!(report(&reader, &config, date, date - Days::new(1)).is_err());
+        assert!(report(&reader, &config, date, date - jiff::Span::new().days(1)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn smoothing_preserves_gaps_days_and_website_evidence() {
+        let apps: Vec<_> = ["editor", "terminal", "zen-site:example.org", "zen-site:"]
+            .into_iter()
+            .map(|key| App {
+                key: key.into(),
+                label: key.into(),
+                open: (!key.starts_with("zen-site:")).then_some(0),
+                focus: Vec::new(),
+            })
+            .collect();
+        let raw = [
+            (0, 0, 8),
+            (1, 8, 10),
+            (0, 10, 15), // quick detour
+            (1, 16, 18), // after a gap
+            (0, 18, 30),
+            (2, 30, 31),
+            (1, 31, 33), // confirmed site
+            (0, 33, 38),
+            (3, 38, 40),
+            (1, 40, 42), // unknown site
+            (0, 42, 51),
+            (1, 51, 53), // midnight at 50
+            (0, 53, 56),
+            (1, 56, 57),
+        ];
+        assert_eq!(
+            smooth_visits(&raw, &apps, &[50, 60]),
+            [
+                (0, 0, 15),
+                (1, 16, 18),
+                (0, 18, 30),
+                (2, 30, 31),
+                (1, 31, 33),
+                (0, 33, 38),
+                (3, 38, 40),
+                (1, 40, 42),
+                (0, 42, 51),
+                (1, 51, 53),
+                (0, 53, 57),
+            ]
+        );
+    }
+
+    #[test]
+    fn smoothing_is_reversible_and_consistent_across_reports() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let config = Config::default();
+        let path = temp.path().join("history.db");
+        let mut writer = Storage::open(Some(&path), &config)?;
+        let date = Date::new(2025, 4, 5)?;
+        let start = activity::midnight(date)?;
+        let run = writer.start_daemon_run(start)?;
+        writer.finish_daemon_run(run.run_id, start + 1200)?;
+        for (class, a, b) in [
+            ("editor", 590, 599),
+            ("pass", 599, 601),
+            ("editor", 601, 606),
+            ("pass", 606, 607),
+            ("other", 607, 609),
+            ("terminal", 609, 610),
+            ("terminal", 610, 612),
+            ("pass", 612, 613),
+            ("editor", 613, 621),
+        ] {
+            let id = writer.start_interval(IntervalKind::Focused, class, None, None, start + a)?;
+            writer.close_interval(id, start + b)?;
+        }
+        let reader = Storage::open_read_only(Some(&path), &config)?;
+        let original = report(&reader, &config, date, date)?;
+        let options = ViewOptions {
+            smooth_switches: true,
+            ..Default::default()
+        };
+        let day = report_with_options(&reader, &config, date, date, options)?;
+        assert_eq!(original.visits.len(), 8);
+        let editor = original.visits[0].0;
+        let terminal = original.visits[5].0;
+        assert_eq!(
+            day.visits,
+            [
+                (editor, start + 590, start + 609),
+                (terminal, start + 609, start + 613),
+                (editor, start + 613, start + 621),
+            ]
+        );
+        assert_eq!(day.switches, [(editor, terminal, 1), (terminal, editor, 1)]);
+        assert_eq!(day.apps[editor].focus[..2], [10, 17]);
+        assert_eq!(day.apps[terminal].focus[..2], [0, 4]);
+        let week = report_with_options(&reader, &config, date, date.tomorrow()?, options)?;
+        assert!(week.visits.is_empty());
+        assert_eq!(day.switches, week.switches);
+        for (i, app) in day.apps.iter().enumerate() {
+            assert_eq!(app.open, original.apps[i].open);
+            assert_eq!(app.focus.iter().sum::<i64>(), week.apps[i].focus[0]);
+        }
+        let album = serde_json::to_value(memories::report_with_options(
+            &reader, &config, date, options,
+        )?)?;
+        assert_eq!(album["stories"][0]["kind"], "moment");
+        assert_eq!(album["stories"][0]["seconds"], 19);
+        assert_eq!(
+            serde_json::to_value(original)?,
+            serde_json::to_value(report(&reader, &config, date, date)?)?
+        );
         Ok(())
     }
 }

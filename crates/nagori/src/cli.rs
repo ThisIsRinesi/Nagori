@@ -13,8 +13,8 @@ use crate::storage::{
     TitleRepair,
 };
 use anyhow::Result;
-use chrono::{Duration, Local, NaiveDate, TimeZone};
 use clap::{Parser, Subcommand, ValueEnum};
+use jiff::civil::Date;
 use serde::Serialize;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -54,19 +54,18 @@ pub enum Commands {
     /// Read a bounded desktop activity graph from one SQLite snapshot.
     Flow {
         #[arg(long)]
-        from: chrono::NaiveDate,
+        from: jiff::civil::Date,
         #[arg(long)]
-        through: chrono::NaiveDate,
-        /// Replace attributed Zen foreground time with recorded site domains.
-        #[arg(long)]
-        zen_sites: bool,
+        through: jiff::civil::Date,
+        #[command(flatten)]
+        options: crate::flow::ViewOptions,
     },
     /// Revisit recorded moments in the year ending on a local date.
     Memories {
         #[arg(long)]
-        through: chrono::NaiveDate,
-        #[arg(long)]
-        zen_sites: bool,
+        through: jiff::civil::Date,
+        #[command(flatten)]
+        options: crate::flow::ViewOptions,
     },
     /// Explicit separate discovery repository operations (versioned JSON).
     Discovery(crate::discovery_cli::Command),
@@ -549,16 +548,12 @@ pub fn purge_cutoff(
         return Ok(None);
     }
     if let Some(days) = older_than_days {
-        return Ok(Some(
-            (clock::local_now() - Duration::days(days as i64)).timestamp(),
-        ));
+        return Ok(Some(clock::unix_now() - i64::from(days) * 86400));
     }
-    let date = NaiveDate::parse_from_str(before.unwrap_or_default(), "%Y-%m-%d")?;
-    let cutoff = Local
-        .from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
-        .single()
+    let date = Date::strptime("%Y-%m-%d", before.unwrap_or_default())?;
+    let cutoff = crate::clock::at_local(date.at(0, 0, 0, 0))
         .ok_or_else(|| anyhow::anyhow!("failed to resolve local purge cutoff"))?;
-    Ok(Some(cutoff.timestamp()))
+    Ok(Some(cutoff.timestamp().as_second()))
 }
 
 pub fn print_purge_report(report: &PurgeReport, json: bool) -> Result<()> {
@@ -976,26 +971,16 @@ mod tests {
         let db = dir.path().join("nagori.db");
         let config = Config::default();
         let storage = Storage::open(Some(&db), &config)?;
-        let selected_date = Local::now().date_naive() - Duration::days(1);
-        let previous_date = selected_date - Duration::days(1);
-        let selected_start = Local
-            .from_local_datetime(
-                &selected_date
-                    .and_hms_opt(1, 0, 0)
-                    .expect("valid selected test time"),
-            )
-            .single()
+        let selected_date = jiff::ZonedDateTime::now().date() - jiff::Span::new().days(1);
+        let previous_date = selected_date - jiff::Span::new().days(1);
+        let selected_start = crate::clock::at_local(selected_date.at(1, 0, 0, 0))
             .expect("selected test time should resolve")
-            .timestamp();
-        let previous_start = Local
-            .from_local_datetime(
-                &previous_date
-                    .and_hms_opt(1, 0, 0)
-                    .expect("valid previous test time"),
-            )
-            .single()
+            .timestamp()
+            .as_second();
+        let previous_start = crate::clock::at_local(previous_date.at(1, 0, 0, 0))
             .expect("previous test time should resolve")
-            .timestamp();
+            .timestamp()
+            .as_second();
 
         let previous = storage.start_interval(
             crate::storage::IntervalKind::Focused,
@@ -1020,11 +1005,11 @@ mod tests {
         assert_eq!(report.daily.len(), 2);
         assert_eq!(
             report.daily[0].date,
-            previous_date.format("%Y-%m-%d").to_string()
+            previous_date.strftime("%Y-%m-%d").to_string()
         );
         assert_eq!(
             report.daily[1].date,
-            selected_date.format("%Y-%m-%d").to_string()
+            selected_date.strftime("%Y-%m-%d").to_string()
         );
 
         Ok(())

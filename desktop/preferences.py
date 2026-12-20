@@ -26,7 +26,7 @@ class Preferences:
         if key == "view":
             return isinstance(value, str) and value in self.views
         return (
-            key in ("zen_sites", "reduce_motion", "builtin_colors")
+            key in ("zen_sites", "smooth_switches", "reduce_motion", "builtin_colors")
             and type(value) is bool
         )
 

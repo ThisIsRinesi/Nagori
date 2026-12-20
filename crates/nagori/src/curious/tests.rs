@@ -16,10 +16,10 @@ fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let config = Config::default();
     let mut activity = Storage::open(Some(&dir.path().join("activity.db")), &config).unwrap();
-    let start = NaiveDate::from_ymd_opt(2026, 3, 2).unwrap();
+    let start = Date::new(2026, 3, 2).unwrap();
     for n in 0..28 {
-        let a = activity::midnight(start + Duration::days(n)).unwrap();
-        let b = activity::midnight(start + Duration::days(n + 1)).unwrap();
+        let a = activity::midnight(start + jiff::Span::new().days(n)).unwrap();
+        let b = activity::midnight(start + jiff::Span::new().days(n + 1)).unwrap();
         let run = activity.start_daemon_run(a).unwrap();
         activity.finish_daemon_run(run.run_id, b).unwrap();
         for (key, hour, seconds) in [
@@ -535,9 +535,9 @@ fn replace_focus(f: &Fixture, mode: &str) {
         .conn
         .execute("DELETE FROM media_intervals", [])
         .unwrap();
-    let start = NaiveDate::from_ymd_opt(2026, 3, 2).unwrap();
+    let start = Date::new(2026, 3, 2).unwrap();
     for n in 0..28 {
-        let a = activity::midnight(start + Duration::days(n)).unwrap() + 10 * 3600;
+        let a = activity::midnight(start + jiff::Span::new().days(n)).unwrap() + 10 * 3600;
         if mode == "ambiguous" {
             focus(&f.activity, "source", a, a + 900);
             focus(&f.activity, &format!("target-{}", n % 3), a + 900, a + 1800);
@@ -562,9 +562,9 @@ fn stable_history_has_zero_positive_candidates_and_ambiguous_pairs_abstain() {
 #[test]
 fn no_transition_is_fabricated_across_a_tracking_gap() {
     let f = fixture();
-    let start = NaiveDate::from_ymd_opt(2026, 3, 2).unwrap();
+    let start = Date::new(2026, 3, 2).unwrap();
     for n in 0..28 {
-        let a = activity::midnight(start + Duration::days(n)).unwrap() + 10 * 3600 + 890;
+        let a = activity::midnight(start + jiff::Span::new().days(n)).unwrap() + 10 * 3600 + 890;
         f.activity.conn.execute("INSERT INTO unobserved_intervals(kind,started_at,ended_at) VALUES('unobserved',?1,?2)",[a,a+20]).unwrap();
     }
     let (r, c, m) = inputs(&f);
@@ -582,12 +582,8 @@ fn routine_clock_shift_wraps_midnight_instead_of_claiming_twenty_hours() {
     let (r, mut c, m) = inputs(&f);
     for span in &mut c.focus {
         if span.app_class == "code" {
-            let date = Local
-                .timestamp_opt(span.started_at, 0)
-                .single()
-                .unwrap()
-                .date_naive();
-            let recent = date >= NaiveDate::from_ymd_opt(2026, 3, 16).unwrap();
+            let date = crate::clock::local_at(span.started_at).unwrap().date();
+            let recent = date >= Date::new(2026, 3, 16).unwrap();
             let a = activity::midnight(date).unwrap() + if recent { 2 * 3600 } else { 22 * 3600 };
             span.started_at = a;
             span.ended_at = a + 1800;
@@ -721,7 +717,7 @@ fn historical_window_changes_outside_anchor_also_block_writes() {
 #[test]
 fn row_budget_rejects_source_before_creating_any_discovery() {
     let f = fixture();
-    let a = activity::midnight(NaiveDate::from_ymd_opt(2026, 3, 28).unwrap()).unwrap();
+    let a = activity::midnight(Date::new(2026, 3, 28).unwrap()).unwrap();
     f.activity.conn.execute(
         "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<131073) INSERT INTO unobserved_intervals(kind,started_at,ended_at) SELECT 'unobserved',?1,?1+1 FROM n",[a]).unwrap();
     assert!(matches!(
@@ -985,10 +981,10 @@ fn withdrawal_evidence_counts_actual_eligible_dates_not_the_threshold() {
 #[test]
 fn dense_window_above_old_row_and_byte_limits_has_compact_stable_witness() {
     let f = fixture();
-    let start = NaiveDate::from_ymd_opt(2026, 3, 2).unwrap();
+    let start = Date::new(2026, 3, 2).unwrap();
     f.activity.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
     for day in 0..28 {
-        let a = activity::midnight(start + Duration::days(day)).unwrap() + 11 * 3600;
+        let a = activity::midnight(start + jiff::Span::new().days(day)).unwrap() + 11 * 3600;
         f.activity.conn.execute("WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<399) INSERT INTO intervals(kind,app_class,started_at,ended_at,focus_policy_version) SELECT 'focused','dense-fixture',?1+x,?1+x+1,(SELECT focus_policy_version FROM intervals LIMIT 1) FROM n",[a]).unwrap();
     }
     f.activity.conn.execute_batch("COMMIT").unwrap();
@@ -1104,7 +1100,7 @@ fn legacy_witness_is_checked_before_quiet_digest_upgrade() {
 #[test]
 fn streaming_byte_budget_rejects_aggregate_input_before_any_write() {
     let f = fixture();
-    let a = activity::midnight(NaiveDate::from_ymd_opt(2026, 3, 28).unwrap()).unwrap();
+    let a = activity::midnight(Date::new(2026, 3, 28).unwrap()).unwrap();
     let label = "x".repeat(1024 * 1024);
     f.activity.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
     for n in 0..17 {
@@ -1582,8 +1578,8 @@ fn maintenance_recovers_a_durable_interrupted_checkpoint() {
         state: "running".into(),
         through: "2026-03-29".into(),
         method_version: METHOD,
-        started_at: chrono::Utc::now().timestamp() - 60,
-        next_attempt_ts: chrono::Utc::now().timestamp() + 86400,
+        started_at: jiff::Timestamp::now().as_second() - 60,
+        next_attempt_ts: jiff::Timestamp::now().as_second() + 86400,
         ..Default::default()
     };
     crate::discovery_lifecycle::save(&mut writer, &interrupted).unwrap();
@@ -1608,7 +1604,7 @@ fn cooperative_cancel_interrupts_dense_read_without_partial_analytical_revisions
         atomic::{AtomicBool, Ordering},
     };
     let f = fixture();
-    let a = activity::midnight(NaiveDate::from_ymd_opt(2026, 3, 28).unwrap()).unwrap();
+    let a = activity::midnight(Date::new(2026, 3, 28).unwrap()).unwrap();
     f.activity.conn.execute("WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<49999) INSERT INTO intervals(kind,app_class,started_at,ended_at) SELECT 'focused','dense-cancel-fixture',?1+x,?1+x+1 FROM n",[a]).unwrap();
     evaluate_fixture(&f, true).unwrap();
     let reader = Reader::open(&f.store).unwrap();

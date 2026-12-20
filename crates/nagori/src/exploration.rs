@@ -2,7 +2,7 @@
 //! never a calibrated forecast. All baselines precede the displayed local day.
 use crate::activity::{AnalysisContext, Coverage, midnight};
 use anyhow::Result;
-use chrono::{Datelike, Duration, Local, TimeZone, Timelike};
+
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -66,11 +66,11 @@ pub(crate) fn profiles(
         .collect();
     let mut at = start;
     while at < end {
-        let local = Local.timestamp_opt(at, 0).single().unwrap();
-        let remaining = 3600 - i64::from(local.minute() * 60 + local.second());
+        let local = crate::clock::local_at(at).unwrap();
+        let remaining = 3600 - (i64::from(local.minute()) * 60 + i64::from(local.second()));
         let stop = (at + remaining).min(end);
-        let cell =
-            &mut hours[(local.weekday().num_days_from_monday() * 24 + local.hour()) as usize];
+        let cell = &mut hours
+            [local.weekday().to_monday_zero_offset() as usize * 24 + local.hour() as usize];
         cell.observed_seconds += observation.covered(at, stop);
         // Only complete real hours qualify. Repeated DST hours are separate
         // calendar occurrences; missing DST hours never become zero samples.
@@ -80,17 +80,13 @@ pub(crate) fn profiles(
         }
         at = stop;
     }
-    let first = Local.timestamp_opt(start, 0).single().unwrap().date_naive();
-    let last = Local
-        .timestamp_opt(end - 1, 0)
-        .single()
-        .unwrap()
-        .date_naive();
+    let first = crate::clock::local_at(start).unwrap().date();
+    let last = crate::clock::local_at(end - 1).unwrap().date();
     let mut days = Vec::new();
-    for n in 0..=(last - first).num_days() {
-        let date = first + Duration::days(n);
+    for n in 0..=(last - first).get_days() {
+        let date = first + jiff::Span::new().days(n);
         let a = midnight(date)?;
-        let b = midnight(date + Duration::days(1))?;
+        let b = midnight(date + jiff::Span::new().days(1))?;
         let from = a.max(start);
         let to = b.min(end);
         let complete = from == a && to == b;
@@ -100,9 +96,9 @@ pub(crate) fn profiles(
         // calculated by the existing engine.
         if complete {
             for week in 1..=8 {
-                let earlier = date - Duration::weeks(week);
+                let earlier = date - jiff::Span::new().weeks(week);
                 let x = midnight(earlier)?;
-                let y = midnight(earlier + Duration::days(1))?;
+                let y = midnight(earlier + jiff::Span::new().days(1))?;
                 if x >= context.scan_start {
                     past.push(focus.covered(x, y));
                 }
@@ -160,12 +156,8 @@ pub(crate) fn episodes(
             let gap = a - last.end;
             if last.category == key
                 && (0..=300).contains(&gap)
-                && Local.timestamp_opt(a, 0).single().unwrap().date_naive()
-                    == Local
-                        .timestamp_opt(last.start, 0)
-                        .single()
-                        .unwrap()
-                        .date_naive()
+                && crate::clock::local_at(a).unwrap().date()
+                    == crate::clock::local_at(last.start).unwrap().date()
                 && context.observation.covered(last.end, a) == gap
                 && context.pauses.covered(last.end, a) == 0
             {
@@ -208,16 +200,16 @@ mod tests {
     use crate::storage::{IntervalKind, TimelineInterval};
     #[test]
     fn profiles_include_quiet_days_keep_today_partial_and_exclude_future_baselines() {
-        let date = chrono::NaiveDate::from_ymd_opt(2026, 1, 28).unwrap();
+        let date = jiff::civil::Date::new(2026, 1, 28).unwrap();
         let start = midnight(date).unwrap();
-        let end = midnight(date + Duration::days(1)).unwrap();
+        let end = midnight(date + jiff::Span::new().days(1)).unwrap();
         let mut observation = vec![(start, end)];
         let mut focus = Vec::new();
         for week in 1..=4 {
-            let a = midnight(date - Duration::weeks(week)).unwrap();
+            let a = midnight(date - jiff::Span::new().weeks(week)).unwrap();
             observation.push((
                 a,
-                midnight(date - Duration::weeks(week) + Duration::days(1)).unwrap(),
+                midnight(date - jiff::Span::new().weeks(week) + jiff::Span::new().days(1)).unwrap(),
             ));
             focus.push(TimelineInterval {
                 kind: IntervalKind::Focused,
@@ -300,9 +292,9 @@ pub(crate) fn day_comparison(
     if end <= start {
         return Ok(None);
     }
-    let from = Local.timestamp_opt(start, 0).single().unwrap();
-    let through = Local.timestamp_opt(end - 1, 0).single().unwrap();
-    if from.date_naive() != through.date_naive() {
+    let from = crate::clock::local_at(start).unwrap();
+    let through = crate::clock::local_at(end - 1).unwrap();
+    if from.date() != through.date() {
         return Ok(None);
     }
     let windows = if let Some(("domain", key)) = selector {
@@ -321,28 +313,24 @@ pub(crate) fn day_comparison(
             .collect()
     };
     let focus = Coverage::new(windows);
-    let date = from.date_naive();
-    let complete = end == midnight(date + Duration::days(1))?;
-    let stop_time = Local.timestamp_opt(end, 0).single().unwrap().time();
+    let date = from.date();
+    let complete = end == midnight(date + jiff::Span::new().days(1))?;
+    let stop_time = crate::clock::local_at(end).unwrap().time();
     let mut values = Vec::new();
     let mut dates = Vec::new();
     for week in 1..=8 {
-        let earlier = date - Duration::weeks(week);
+        let earlier = date - jiff::Span::new().weeks(week);
         // Skip ambiguous or missing DST wall-clock boundaries rather than guess.
-        let Some(a) = Local
-            .from_local_datetime(&earlier.and_time(from.time()))
-            .single()
-            .map(|t| t.timestamp())
+        let Some(a) = crate::clock::at_local(earlier.to_datetime(from.time()))
+            .map(|t| t.timestamp().as_second())
         else {
             continue;
         };
         let b = if complete {
-            midnight(earlier + Duration::days(1))?
+            midnight(earlier + jiff::Span::new().days(1))?
         } else {
-            let Some(b) = Local
-                .from_local_datetime(&earlier.and_time(stop_time))
-                .single()
-                .map(|t| t.timestamp())
+            let Some(b) = crate::clock::at_local(earlier.to_datetime(stop_time))
+                .map(|t| t.timestamp().as_second())
             else {
                 continue;
             };
@@ -361,12 +349,10 @@ pub(crate) fn day_comparison(
         baseline_seconds: crate::analytics::median(&values),
         current_seconds: focus.covered(start, end),
         dates,
-        weekday: date.format("%A").to_string(),
-        until: Local
-            .timestamp_opt(end, 0)
-            .single()
+        weekday: date.strftime("%A").to_string(),
+        until: crate::clock::local_at(end)
             .unwrap()
-            .format("%H:%M")
+            .strftime("%H:%M")
             .to_string(),
         partial: !complete,
     }))

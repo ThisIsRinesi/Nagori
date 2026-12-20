@@ -22,6 +22,10 @@ from motion import Changeover
 
 TITLES = {
     "anniversary": "On this day",
+    "debut": "The first visit",
+    "evening": "Longest evening",
+    "weekend": "Weekend record",
+    "then-now": "Then and now",
     "reunion": "Old friends",
     "duet": "In tandem",
     "trail": "Rabbit hole",
@@ -39,37 +43,59 @@ def copy_for(s):
     name = s["names"][0]
     kind = s["kind"]
     length = duration(s.get("seconds", 0))
-    if s.get("presentation") and kind == "reunion":
-        return name, f"Two recorded visits at least two weeks apart. This one lasted {length}."
-    if s.get("presentation") and kind == "spell":
-        return name, f"{length} across {s['days']} days accounted for at least 75% of its recorded focus."
+    private = s.get("presentation")
+    if kind == "debut":
+        if s["years"]:
+            ago = "One year" if s["years"] == 1 else f"{s['years']} years"
+            return name, f"{ago} ago on this day, Nagori caught your first visit here. It lasted {length}."
+        return name, (
+            f"It started with {length}. You came back on {s['days'] - 1} more days, "
+            f"bringing your time here to {duration(s['total'])}."
+        )
+    if kind == "evening":
+        when = "that evening" if private else "between 6 pm and midnight"
+        return name, f"You spent {length} here {when}. That’s a record for this album."
+    if kind == "weekend":
+        when = "One weekend" if private else f"The weekend of {short(s['saturday'])}"
+        return name, f"{when} stands out. By Sunday night you’d spent {length} here, your biggest weekend in this album."
+    if kind == "then-now":
+        before = s["before"] / s["before_total"]
+        after = s["after"] / s["after_total"]
+        if not before:
+            return name, f"Missing from the first four weeks, then {after:.1%} of your recorded focus in the latest four."
+        if not after:
+            return name, f"It held {before:.1%} of your focus in the first four weeks. There’s no recorded time here in the latest four."
+        if after >= 2 * before:
+            lead = "Its share of your focus at least doubled"
+        elif before >= 2 * after:
+            lead = "Its share of your focus fell by half or more"
+        else:
+            lead = "Its share of your focus grew" if after > before else "Its share of your focus fell"
+        return name, (
+            f"{lead}, from {before:.1%} in your first four weeks "
+            f"to {after:.1%} in the latest four."
+        )
     if kind == "reunion":
-        return (
-            name,
-            f"Last recorded on {short(s['previous'])}, then back in focus for {length} on this day.",
-        )
+        gap = (date.fromisoformat(s["day"]) - date.fromisoformat(s["previous"])).days
+        return name, f"After {gap} days between sightings, you spent {length} here on the day you returned."
     if kind == "duet":
-        return "  +  ".join(
-            s["names"]
-        ), f"You switched directly between these two {s['switches']} times that day."
-    if kind == "first":
-        return (
-            name,
-            f"First seen in the past year on this day. You spent {length} here across {s['days']} recorded days.",
+        return "  +  ".join(s["names"]), (
+            f"Back and forth, {s['switches']} times in one day. Replay takes you to the first exchange."
         )
+    if kind == "first":
+        return name, f"Here’s where it first appears in this album. By the end, {length} across {s['days']} days."
     if kind == "trail":
-        return (
-            f"{s['visits']} visits in {length}",
-            f"Starting in {name if len(name) <= 32 else name[:31] + '…'}, you moved between {s['apps']} apps or sites without a recorded break.",
+        first, last = (n if len(n) <= 24 else n[:23] + "…" for n in (name, s["names"][-1]))
+        ending = "right back where you started" if first == last else f"in {last}"
+        return f"{s['visits']} visits in {length}", (
+            f"You started in {first}, moved through {s['apps']} apps or sites and ended up {ending}."
         )
     if kind == "spell":
-        return (
-            name,
-            f"From {short(s['first'])} to {short(s['last'])}, you spent {length} here. Those {s['days']} days account for at least 75% of its focus time in this year of history.",
-        )
+        when = "In one short stretch" if private else f"From {short(s['first'])} to {short(s['last'])}"
+        return name, f"{when}, you spent {length} here. Those {s['days']} days hold at least three quarters of its time in this album."
     if kind == "anniversary":
-        return name, f"One year earlier, you spent {length} here in a single visit."
-    return name, f"A single visit that lasted {length}. Rewind to the moment it began."
+        return name, f"A year earlier on this day, you stayed here for {length} in a single visit."
+    return name, f"One uninterrupted visit of {length}. Replay takes you back to the beginning."
 
 
 class Trace(QWidget):
@@ -86,37 +112,51 @@ class Trace(QWidget):
         self.hover = None
         self.setAccessibleName("Daily focus. Choose a recorded day to replay it.")
 
-    def display(self, story, color):
+    def display(self, story, colors):
         self.story = story
-        self.color = color
+        self.colors = colors
+        self.setFixedHeight(80 if story["kind"] == "then-now" else 58)
         self.first = date.fromisoformat(story["trace_from"])
         self.hover = None
         self.update()
 
+    def day(self, index):
+        if self.story["kind"] == "then-now" and index >= 28:
+            return date.fromisoformat(self.story["recent"]) + timedelta(days=index - 28)
+        return self.first + timedelta(days=index)
+
+    def spacing(self):
+        gap = 18 if self.story["kind"] == "then-now" else 0
+        return gap, max(1, self.width() - gap) / len(self.story["trace"])
+
     def at(self, event):
-        return min(
-            len(self.story["trace"]) - 1,
-            max(
-                0,
-                int(
-                    event.position().x()
-                    * len(self.story["trace"])
-                    / max(1, self.width())
-                ),
-            ),
-        )
+        gap, dx = self.spacing()
+        x = event.position().x()
+        if gap and x >= 28 * dx:
+            if x < 28 * dx + gap:
+                return None
+            x -= gap
+        return min(len(self.story["trace"]) - 1, max(0, int(x / dx)))
 
     def mouseMoveEvent(self, event):
         if not self.story:
             return
         self.hover = self.at(event)
+        if self.hover is None:
+            self.unsetCursor()
+            self.inspected.emit("")
+            self.update()
+            return
         n = self.story["trace"][self.hover]
         self.setCursor(
             Qt.CursorShape.PointingHandCursor if n else Qt.CursorShape.ArrowCursor
         )
-        day = self.first + timedelta(days=self.hover)
+        day = self.day(self.hover)
+        index = self.hover + 1
+        if self.story["kind"] == "then-now":
+            index = self.hover % 28 + 1
         self.inspected.emit(
-            (f"Day {self.hover + 1}" if self.story.get("presentation") else day.strftime("%b %-d, %Y"))
+            (f"Day {index}" if self.story.get("presentation") else day.strftime("%b %-d, %Y"))
             + "   ·   "
             + ("Untracked" if n is None else duration(n))
         )
@@ -130,8 +170,8 @@ class Trace(QWidget):
     def mousePressEvent(self, event):
         if self.story and event.button() == Qt.MouseButton.LeftButton:
             i = self.at(event)
-            if self.story["trace"][i]:
-                self.open_day.emit(self.first + timedelta(days=i))
+            if i is not None and self.story["trace"][i]:
+                self.open_day.emit(self.day(i))
 
     def paintEvent(self, event):
         if not self.story:
@@ -140,11 +180,11 @@ class Trace(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         values = self.story["trace"]
         peak = max((n or 0 for n in values), default=0) or 1
-        dx = self.width() / len(values)
+        gap, dx = self.spacing()
         width = min(9, dx * 0.63)
         p.setPen(Qt.PenStyle.NoPen)
         for i, n in enumerate(values):
-            x = (i + 0.5) * dx
+            x = (i + 0.5) * dx + (gap if i >= 28 else 0)
             if n is None:
                 p.fillRect(
                     QRectF(x - width * 0.4, 34, width * 0.8, 1), QColor(ink.guide)
@@ -155,7 +195,7 @@ class Trace(QWidget):
             p.setBrush(
                 QColor(ink.text)
                 if i == self.hover
-                else alpha(self.color, 255 if active else 140 if n else 48)
+                else alpha(self.colors[int(bool(gap) and i >= 28)], 255 if active else 174 if n else 48)
             )
             p.drawRoundedRect(
                 QRectF(x - width / 2, 36 - high, width, high),
@@ -167,6 +207,24 @@ class Trace(QWidget):
                 p.drawEllipse(QRectF(x - 2, 39, 4, 4))
         p.setPen(QColor(ink.muted))
         p.setFont(font(11, 500, MONO))
+        if gap:
+            for i, title in [(0, "Then"), (28, "Now")]:
+                x = 0 if i == 0 else 28 * dx + gap
+                p.setPen(QColor(ink.muted))
+                p.setFont(font(11, 500, MONO))
+                if not self.story.get("presentation"):
+                    title += self.day(i).strftime(" · %b %-d, %Y")
+                if p.fontMetrics().horizontalAdvance(title) > 28 * dx:
+                    if not self.story.get("presentation"):
+                        title = self.day(i).strftime("%b %-d, %Y")
+                p.drawText(QRectF(x, 42, 28 * dx, 16), Qt.AlignmentFlag.AlignCenter, title)
+                p.setFont(font(14, 650))
+                p.setPen(QColor(self.colors[int(i > 0)]))
+                amount = self.story["after" if i else "before"]
+                p.drawText(QRectF(x, 58, 28 * dx, 21), Qt.AlignmentFlag.AlignCenter,
+                           duration(amount) if amount else "None recorded")
+            p.end()
+            return
         for i in (0, len(values) - 1):
             day = self.first + timedelta(days=i)
             align = Qt.AlignmentFlag.AlignRight if i else Qt.AlignmentFlag.AlignLeft
@@ -206,7 +264,7 @@ class Memories(QWidget):
         self.split = QBoxLayout(QBoxLayout.Direction.TopToBottom, self.scene)
         self.split.setContentsMargins(0, 0, 0, 0)
         self.art = Keepsake()
-        self.art.setMinimumHeight(165)
+        self.art.setMinimumHeight(132)
         self.split.addWidget(self.art, 6)
         self.words = QWidget()
         self.words.setMaximumWidth(530)
@@ -291,19 +349,26 @@ class Memories(QWidget):
 
     def display(self, stories, position, reduced):
         index, key = position
+        previous = self.stories[self.index] if self.stories else None
+        changed_motion = self.reduced != reduced
         self.reduced = reduced
         self.stories = stories
         self.index = next(
             (i for i, story in enumerate(stories) if self.identity(story) == key),
             min(index, len(stories) - 1),
         )
-        self.present()
+        # A quiet refresh should leave a reader’s hover and animation intact.
+        if changed_motion or previous != stories[self.index]:
+            self.present()
+        else:
+            self.update_navigation()
 
     def present(self):
         s = self.stories[self.index]
         self.art.set_story(s, self.reduced)
         tint = self.art.colors[0]
-        self.kind.setText(TITLES[s["kind"]].upper())
+        title = "Anniversary" if s.get("years") else TITLES[s["kind"]]
+        self.kind.setText(title.upper())
         self.kind.setStyleSheet(f"color:{tint}")
         self.name, message = copy_for(s)
         self.heading.setToolTip(self.name)
@@ -313,16 +378,19 @@ class Memories(QWidget):
         self.stamp.setStyleSheet(f"color:{ink.muted}")
         self.detail.setText(message)
         self.detail.setStyleSheet(f"color:{ink.secondary}")
-        self.trace.display(s, tint)
+        self.trace.display(s, self.art.colors)
         self.context.setStyleSheet(f"color:{ink.muted}")
         self.describe("")
-        self.number.setText(f"{self.index + 1:02} / {len(self.stories):02}")
-        for b in (self.previous, self.next, self.shuffle):
-            b.setEnabled(len(self.stories) > 1)
+        self.update_navigation()
         self.play.setStyleSheet(
             f"QPushButton {{background:{tint};color:{ink.base};border-radius:10px;}} QPushButton:hover,QPushButton:focus {{background:{ink.text};}}"
         )
         self.fit()
+
+    def update_navigation(self):
+        self.number.setText(f"{self.index + 1:02} / {len(self.stories):02}")
+        for b in (self.previous, self.next, self.shuffle):
+            b.setEnabled(len(self.stories) > 1)
 
     def describe(self, text):
         if self.stories:
@@ -330,6 +398,7 @@ class Memories(QWidget):
             self.art.update()
             s = self.stories[self.index]
             caption = {
+                "then-now": "Daily focus in each 28-day period",
                 "trail": "All focus by day",
                 "duet": "Combined focus by day",
             }.get(s["kind"], "Focus by day")
@@ -357,6 +426,7 @@ class Memories(QWidget):
                     Qt.AlignmentFlag.AlignLeft if wide else Qt.AlignmentFlag.AlignCenter
                 )
         compact = self.width() < 410
+        self.words.layout().setSpacing(6 if compact else 9)
         self.shuffle.setText("↝" if compact else "Shuffle")
         self.play.setText("Replay" if compact else "Replay moment")
         self.number.setFixedWidth(54 if compact else 67)
@@ -392,7 +462,7 @@ class Memories(QWidget):
         word_height = self.words.layout().heightForWidth(self.words.width())
         self.words.setMinimumHeight(max(185, word_height))
         self.setMinimumHeight(
-            56 + (max(270, word_height) if wide else 175 + word_height)
+            56 + (max(270, word_height) if wide else 142 + word_height)
         )
 
     def resizeEvent(self, event):
@@ -407,7 +477,7 @@ class Memories(QWidget):
         self.index = (self.index + delta) % len(self.stories)
         self.present()
         if not self.reduced:
-            self.transition.fade(310, 1 if delta > 0 else -1)
+            self.transition.fade(430, 1 if delta > 0 else -1)
 
     def surprise(self):
         if len(self.stories) > 1:

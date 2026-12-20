@@ -2,7 +2,7 @@
 pub mod scheduler;
 use crate::{analysis_control, curious, discovery::*};
 use anyhow::{Result, ensure};
-use chrono::Local;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -93,7 +93,7 @@ pub(crate) fn save(writer: &mut Writer, value: &Checkpoint) -> Result<()> {
         writer.read().discovery(&id)?.unwrap()
     };
     let date = if value.through.is_empty() {
-        Local::now().date_naive().to_string()
+        jiff::ZonedDateTime::now().date().to_string()
     } else {
         value.through.clone()
     };
@@ -114,7 +114,7 @@ pub(crate) fn save(writer: &mut Writer, value: &Checkpoint) -> Result<()> {
         source: SourceProvenance {
             dataset_id: None,
             telemetry_revision: None,
-            cutoff_ts: chrono::Utc::now().timestamp(),
+            cutoff_ts: jiff::Timestamp::now().as_second(),
             coverage: serde_json::Map::new(),
             capabilities: serde_json::Map::new(),
             limitations: vec![
@@ -160,10 +160,10 @@ pub(crate) fn success_in_transaction(
     cp.state = "succeeded".into();
     cp.through = through.into();
     cp.last_success_through = Some(through.into());
-    cp.last_success_ts = Some(chrono::Utc::now().timestamp());
+    cp.last_success_ts = Some(jiff::Timestamp::now().as_second());
     cp.method_version = curious::METHOD;
     cp.failures = 0;
-    cp.next_attempt_ts = chrono::Utc::now().timestamp() + 86400;
+    cp.next_attempt_ts = jiff::Timestamp::now().as_second() + 86400;
     save(writer, &cp)
 }
 /// No creation/enrollment. EOF or one stdin byte requests cooperative cancellation.
@@ -178,7 +178,7 @@ pub fn maintain(
 ) -> Result<Checkpoint> {
     let mut writer = Writer::open_existing(store)?;
     let mut cp = checkpoint(writer.read())?;
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let (_, requested) = crate::living::window(through)?;
     let bound = writer
         .read()
@@ -195,9 +195,9 @@ pub fn maintain(
                 .ok_or(RepositoryError::NotFound)?,
         )?
         .ok_or(RepositoryError::NotFound)?;
-    let source_end = chrono::NaiveDate::parse_from_str(
-        &source_revision.evidence.original_bounds.through,
+    let source_end = jiff::civil::Date::strptime(
         "%Y-%m-%d",
+        &source_revision.evidence.original_bounds.through,
     )?;
     let mut end = next_window(&cp, requested).max(source_end);
     if cp.method_version != curious::METHOD {
@@ -274,7 +274,7 @@ pub fn maintain(
             }
             .into();
             latest.failures = latest.failures.saturating_add(1);
-            latest.next_attempt_ts = chrono::Utc::now().timestamp() + backoff(latest.failures);
+            latest.next_attempt_ts = jiff::Timestamp::now().as_second() + backoff(latest.failures);
             save(&mut writer, &latest)?;
         }
         return Err(if token.load(std::sync::atomic::Ordering::Relaxed) {
@@ -285,18 +285,18 @@ pub fn maintain(
     }
     checkpoint(&Reader::open(store)?)
 }
-fn next_window(cp: &Checkpoint, requested: chrono::NaiveDate) -> chrono::NaiveDate {
+fn next_window(cp: &Checkpoint, requested: jiff::civil::Date) -> jiff::civil::Date {
     if cp.state == "running"
-        && let Ok(pending) = chrono::NaiveDate::parse_from_str(&cp.through, "%Y-%m-%d")
+        && let Ok(pending) = jiff::civil::Date::strptime("%Y-%m-%d", &cp.through)
     {
         return pending.min(requested);
     }
     cp.last_success_through
         .as_ref()
-        .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        .and_then(|s| jiff::civil::Date::strptime("%Y-%m-%d", s).ok())
         .map_or(requested, |last| {
             if last < requested {
-                (last + chrono::Duration::days(7)).min(requested)
+                (last + jiff::Span::new().days(7)).min(requested)
             } else {
                 requested
             }
@@ -378,7 +378,7 @@ pub fn status(store: &Path) -> Result<Value> {
     let runtime = runtime.filter(|v| {
         v["updated_at"]
             .as_i64()
-            .is_some_and(|t| (0..=90).contains(&(chrono::Utc::now().timestamp() - t)))
+            .is_some_and(|t| (0..=90).contains(&(jiff::Timestamp::now().as_second() - t)))
     });
     Ok(
         json!({"checkpoint":checkpoint,"owner":runtime,"pending":request_path(store).is_file() || request_now_path(store).is_file(),"pending_mode":if request_now_path(store).is_file(){Some("now")}else if request_path(store).is_file(){Some("idle")}else{None},"atomic_analytical_publication":true}),
@@ -432,7 +432,7 @@ mod progress_tests {
     use super::*;
     #[test]
     fn pending_windows_resume_and_catch_up_one_week_at_a_time() {
-        let end = chrono::NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
+        let end = jiff::civil::Date::new(2026, 3, 29).unwrap();
         let mut cp = Checkpoint {
             last_success_through: Some("2026-03-01".into()),
             ..Default::default()

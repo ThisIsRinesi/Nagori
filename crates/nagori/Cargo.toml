@@ -1,6 +1,6 @@
 [package]
 name = "nagori"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 license = "MIT"
 description = "Explore Linux activity history with a standalone desktop viewer and Hyprland collector."
@@ -9,9 +9,9 @@ default-run = "nagori"
 
 [dependencies]
 anyhow = "1.0.100"
-chrono = { version = "0.4.42", features = ["clock"] }
 clap = { version = "4.5.53", features = ["derive"] }
 csv = "1.4.0"
+jiff = "1.1.1"
 dirs = "6.0.0"
 futures-util = "0.3.31"
 rusqlite = { version = "0.44.0", features = ["bundled", "functions", "backup", "hooks"] }

@@ -76,7 +76,7 @@ class Days:
             config = None
         except OSError:
             return None
-        return (day, span, self.owner.zen_sites, stat.st_dev, stat.st_ino, config)
+        return (day, span, tuple(self.owner.report_options()), stat.st_dev, stat.st_ino, config)
 
     def get(self, day, span=1):
         key = self.key(day, span)

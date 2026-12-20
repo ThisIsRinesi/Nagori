@@ -6,7 +6,7 @@ use crate::{
     storage::{FocusedIntervalMetadata, IntervalKind, Storage, TimelineInterval},
 };
 use anyhow::Result;
-use chrono::{Datelike, Local, TimeZone, Timelike};
+
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -279,25 +279,27 @@ impl Storage {
         for &(a, b) in &coverage.windows {
             let mut cursor = a;
             while cursor < b {
-                let local = Local
-                    .timestamp_opt(cursor, 0)
-                    .single()
+                let local = crate::clock::local_at(cursor)
                     .ok_or_else(|| anyhow::anyhow!("invalid media timestamp"))?;
-                let next = (cursor + 3600 - i64::from(local.minute() * 60 + local.second())).min(b);
+                let next = (cursor + 3600
+                    - (i64::from(local.minute()) * 60 + i64::from(local.second())))
+                .min(b);
                 *heatmap
-                    .entry((local.weekday().num_days_from_monday(), local.hour()))
+                    .entry((
+                        local.weekday().to_monday_zero_offset() as u32,
+                        local.hour() as u32,
+                    ))
                     .or_insert(0) += next - cursor;
                 cursor = next;
             }
             let mut cursor = a;
             while cursor < b {
-                let date = Local
-                    .timestamp_opt(cursor, 0)
-                    .single()
+                let date = crate::clock::local_at(cursor)
                     .ok_or_else(|| anyhow::anyhow!("invalid media timestamp"))?
-                    .date_naive();
+                    .date();
                 let next = crate::activity::midnight(
-                    date.succ_opt()
+                    date.tomorrow()
+                        .ok()
                         .ok_or_else(|| anyhow::anyhow!("invalid media date"))?,
                 )?
                 .min(b);

@@ -226,7 +226,7 @@ async fn publish(
         narration_eligible,
         state: state.into(),
         owner_pid: std::process::id(),
-        updated_at: chrono::Utc::now().timestamp(),
+        updated_at: jiff::Timestamp::now().as_second(),
     };
     let Some(path) = super::status_path(store) else {
         return;
@@ -267,7 +267,7 @@ async fn publish(
     }
 }
 fn completed_cutoff() -> String {
-    (crate::clock::local_now().date_naive() - chrono::Duration::days(1)).to_string()
+    (crate::clock::local_now().date() - jiff::Span::new().days(1)).to_string()
 }
 pub async fn run(
     mut signals: watch::Receiver<Signal>,
@@ -357,7 +357,7 @@ pub async fn run(
                         policy.next_attempt = now
                             + if exit.success() {
                                 next.map_or(86400, |t| {
-                                    (t - chrono::Utc::now().timestamp()).max(30) as u64
+                                    (t - jiff::Timestamp::now().as_second()).max(30) as u64
                                 })
                             } else {
                                 3600

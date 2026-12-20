@@ -7,7 +7,7 @@ use crate::{
         AppTotals, AppWorkspaceTotals, DayTotals, FocusHeatCell, TimelineInterval, WorkspaceTotals,
     },
 };
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -1482,8 +1482,8 @@ struct ComparisonSupport<'a> {
 }
 
 fn yesterday_total(daily: &[DayTotals], today_key: &str) -> Option<(String, i64)> {
-    let today = NaiveDate::parse_from_str(today_key, "%Y-%m-%d").ok()?;
-    let yesterday = today.pred_opt()?.format("%Y-%m-%d").to_string();
+    let today = Date::strptime("%Y-%m-%d", today_key).ok()?;
+    let yesterday = today.yesterday().ok()?.strftime("%Y-%m-%d").to_string();
     daily
         .iter()
         .find(|day| day.date == yesterday)
@@ -1495,10 +1495,11 @@ fn relative_day_label(day: &DayTotals, today_key: &str) -> String {
         return "Today".to_string();
     }
 
-    if let Ok(today) = NaiveDate::parse_from_str(today_key, "%Y-%m-%d")
+    if let Ok(today) = Date::strptime("%Y-%m-%d", today_key)
         && today
-            .pred_opt()
-            .is_some_and(|yesterday| day.date == yesterday.format("%Y-%m-%d").to_string())
+            .yesterday()
+            .ok()
+            .is_some_and(|yesterday| day.date == yesterday.strftime("%Y-%m-%d").to_string())
     {
         return "Yesterday".to_string();
     }

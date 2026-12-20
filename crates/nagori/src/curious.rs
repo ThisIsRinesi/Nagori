@@ -12,7 +12,7 @@ use crate::{
     storage::Storage,
 };
 use anyhow::{Result, ensure};
-use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Timelike};
+use jiff::civil::Date;
 pub use provenance::ContinuityError;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -150,7 +150,7 @@ pub fn evaluate(
         provenance::preflight(
             &storage,
             activity::midnight(from)?,
-            activity::midnight(end + Duration::days(1))?,
+            activity::midnight(end + jiff::Span::new().days(1))?,
             config.privacy.browser_domains,
         )?;
         let report = explore::daily(

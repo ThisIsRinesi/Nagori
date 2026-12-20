@@ -7,8 +7,8 @@ use crate::{
     storage::{Storage, TimelineInterval},
 };
 use anyhow::{Context, Result};
-use chrono::NaiveDate;
 use clap::{Args, Subcommand, ValueEnum};
+use jiff::civil::Date;
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
 
@@ -219,26 +219,26 @@ fn failure(code: ErrorCode, message: &'static str) -> Response {
 }
 
 struct Range {
-    from: NaiveDate,
-    through: NaiveDate,
+    from: Date,
+    through: Date,
     days: usize,
 }
-fn range(args: &DailyArgs, today: NaiveDate) -> std::result::Result<Range, ErrorCode> {
+fn range(args: &DailyArgs, today: Date) -> std::result::Result<Range, ErrorCode> {
     if args.method_version != METHOD_VERSION {
         return Err(ErrorCode::UnsupportedMethod);
     }
     let parse = |s: &str| {
-        NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        Date::strptime("%Y-%m-%d", s)
             .ok()
-            .filter(|d| d.format("%Y-%m-%d").to_string() == s)
+            .filter(|d| d.strftime("%Y-%m-%d").to_string() == s)
     };
     let from = parse(&args.from).ok_or(ErrorCode::InvalidRange)?;
     let through = parse(&args.through).ok_or(ErrorCode::InvalidRange)?;
-    let days = (through - from).num_days() + 1;
-    if !(1..=MAX_DAYS as i64).contains(&days)
+    let days = (through - from).get_days() + 1;
+    if !(1..=MAX_DAYS as i32).contains(&days)
         || through > today
         || through == today && !args.include_current
-        || through.succ_opt().is_none()
+        || through.tomorrow().ok().is_none()
     {
         return Err(ErrorCode::InvalidRange);
     }
@@ -253,7 +253,7 @@ fn range(args: &DailyArgs, today: NaiveDate) -> std::result::Result<Range, Error
 /// Runtime errors contain no private activity identifiers, SQL or filesystem paths.
 pub fn execute(command: &Command, config_path: Option<&Path>, database: Option<&Path>) -> Response {
     let Command::Daily(args) = command;
-    if let Err(code) = range(args, clock::local_now().date_naive()) {
+    if let Err(code) = range(args, clock::local_now().date()) {
         return failure(
             code,
             "Use method 1 and an inclusive ISO-date range of 1–31 completed days; --include-current permits today, never future dates.",
@@ -320,10 +320,10 @@ fn build(
     args: &DailyArgs,
 ) -> Result<DailyReport> {
     let cutoff = clock::unix_now();
-    let request =
-        range(args, clock::local_now().date_naive()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let request = range(args, clock::local_now().date()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let start = activity::midnight(request.from)?;
-    let end = activity::midnight(request.through.succ_opt().context("date overflow")?)?.min(cutoff);
+    let end =
+        activity::midnight(request.through.tomorrow().ok().context("date overflow")?)?.min(cutoff);
     let recorded = storage.daily_totals_for_local_dates(request.from, request.days, end)?;
     let mut context = AnalysisContext::load_bounded(storage, config, steam, start, end)?;
     let schema: BTreeMap<i64, i64> = storage
@@ -381,9 +381,9 @@ fn build(
     );
     let mut days = Vec::with_capacity(request.days);
     for raw in recorded {
-        let date = NaiveDate::parse_from_str(&raw.date, "%Y-%m-%d")?;
+        let date = Date::strptime("%Y-%m-%d", &raw.date)?;
         let a = activity::midnight(date)?;
-        let full_end = activity::midnight(date.succ_opt().context("date overflow")?)?;
+        let full_end = activity::midnight(date.tomorrow().ok().context("date overflow")?)?;
         let b = full_end.min(end);
         let evaluated = b - a;
         let observed = context.observation.covered(a, b);
@@ -630,9 +630,8 @@ fn timezone() -> Option<String> {
 mod tests {
     use super::*;
     use crate::{report, storage::IntervalKind};
-    use chrono::{Duration, Local};
 
-    fn args(date: NaiveDate) -> DailyArgs {
+    fn args(date: Date) -> DailyArgs {
         DailyArgs {
             from: date.to_string(),
             through: date.to_string(),
@@ -641,11 +640,11 @@ mod tests {
             method_version: 1,
         }
     }
-    fn fixture() -> (tempfile::TempDir, Storage, Config, NaiveDate, i64) {
+    fn fixture() -> (tempfile::TempDir, Storage, Config, Date, i64) {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config::default();
         let store = Storage::open(Some(&dir.path().join("activity.db")), &cfg).unwrap();
-        let date = Local::now().date_naive() - Duration::days(7);
+        let date = jiff::ZonedDateTime::now().date() - jiff::Span::new().days(7);
         let at = activity::midnight(date).unwrap();
         (dir, store, cfg, date, at)
     }
@@ -666,7 +665,7 @@ mod tests {
     #[test]
     fn policy_provenance_is_unknown_for_old_rows_and_explicit_for_mixed_ranges() {
         let (_dir, mut s, c, date, a) = fixture();
-        let b = activity::midnight(date.succ_opt().unwrap()).unwrap();
+        let b = activity::midnight(date.tomorrow().ok().unwrap()).unwrap();
         observed(&mut s, a, b);
         focus(&s, "old-app", a + 100, a + 200);
         let old = summary(&s, &c, &args(date));
@@ -688,8 +687,8 @@ mod tests {
                 .contains(&"collection_policy_eras_not_directly_comparable")
         );
         assert_eq!(mixed.days[0].foreground.seconds, Some(110));
-        let next = date.succ_opt().unwrap();
-        let next_end = activity::midnight(next.succ_opt().unwrap()).unwrap();
+        let next = date.tomorrow().ok().unwrap();
+        let next_end = activity::midnight(next.tomorrow().ok().unwrap()).unwrap();
         observed(&mut s, b, next_end);
         focus(&s, "new-app", b + 100, b + 110);
         let new = summary(&s, &c, &args(next));
@@ -709,7 +708,7 @@ mod tests {
     #[test]
     fn canonical_and_exclusive_views_reconcile_with_production_reports() {
         let (_dir, mut s, c, date, a) = fixture();
-        let end = activity::midnight(date.succ_opt().unwrap()).unwrap();
+        let end = activity::midnight(date.tomorrow().ok().unwrap()).unwrap();
         observed(&mut s, a, end);
         focus(&s, "firefox", a + 100, a + 400);
         focus(&s, "code", a + 500, a + 620);
@@ -745,7 +744,7 @@ mod tests {
             &mut SteamResolver::default(),
             a,
             end,
-            date.succ_opt().unwrap(),
+            date.tomorrow().ok().unwrap(),
             None,
         )
         .unwrap();
@@ -812,7 +811,7 @@ mod tests {
         observed(
             &mut s,
             a,
-            activity::midnight(date.succ_opt().unwrap()).unwrap(),
+            activity::midnight(date.tomorrow().ok().unwrap()).unwrap(),
         );
         let zero = summary(&s, &c, &args(date));
         assert_eq!(zero.days[0].foreground.seconds, Some(0));
@@ -832,11 +831,11 @@ mod tests {
     #[test]
     fn cross_midnight_and_zero_duration_partition_without_loss() {
         let (_dir, s, c, date, _a) = fixture();
-        let next = activity::midnight(date.succ_opt().unwrap()).unwrap();
+        let next = activity::midnight(date.tomorrow().ok().unwrap()).unwrap();
         focus(&s, "code", next - 10, next + 20);
         focus(&s, "empty", next + 40, next + 40);
         let mut a = args(date);
-        a.through = date.succ_opt().unwrap().to_string();
+        a.through = date.tomorrow().ok().unwrap().to_string();
         let r = summary(&s, &c, &a);
         assert_eq!(r.days.len(), 2);
         assert_eq!(r.days[0].foreground.seconds, Some(10));
@@ -853,7 +852,7 @@ mod tests {
     #[test]
     fn current_day_requires_opt_in_and_is_cutoff_bounded() {
         let (_dir, mut s, c, _date, _a) = fixture();
-        let today = Local::now().date_naive();
+        let today = jiff::ZonedDateTime::now().date();
         let start = activity::midnight(today).unwrap();
         observed(&mut s, start, clock::unix_now());
         let mut a = args(today);
@@ -868,8 +867,8 @@ mod tests {
     }
     #[test]
     fn strict_ranges_methods_and_historical_capabilities() {
-        let today = NaiveDate::from_ymd_opt(2026, 10, 28).unwrap();
-        let mut a = args(today - Duration::days(1));
+        let today = Date::new(2026, 10, 28).unwrap();
+        let mut a = args(today - jiff::Span::new().days(1));
         a.from = "2026-10-1".into();
         assert!(range(&a, today).is_err());
         a.from = "2026-10-28".into();
@@ -880,8 +879,8 @@ mod tests {
         a.through = a.from.clone();
         a.include_current = true;
         assert!(range(&a, today).is_err());
-        a = args(today - Duration::days(1));
-        a.from = (today - Duration::days(31)).to_string();
+        a = args(today - jiff::Span::new().days(1));
+        a.from = (today - jiff::Span::new().days(31)).to_string();
         assert_eq!(range(&a, today).unwrap().days, 31);
         a.method_version = 99;
         assert!(matches!(

@@ -48,9 +48,9 @@ pub struct DateBounds {
 impl DateBounds {
     pub(crate) fn validate(&self) -> Result<()> {
         for s in [&self.from, &self.through] {
-            let date = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")?;
+            let date = jiff::civil::Date::strptime("%Y-%m-%d", s)?;
             ensure!(
-                s.len() == 10 && date.format("%Y-%m-%d").to_string() == *s,
+                s.len() == 10 && date.strftime("%Y-%m-%d").to_string() == *s,
                 "invalid calendar date"
             );
         }

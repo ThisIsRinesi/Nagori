@@ -381,7 +381,7 @@ fn apply_request(
         receipt.replayed = true;
         return Ok(receipt);
     }
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let receipt = apply_operation(conn, &request.operation, now, historical_guard)?;
     conn.execute(
         "INSERT INTO write_requests(id,operation_json,receipt_json,created_at) VALUES(?1,?2,?3,?4)",

@@ -1,6 +1,6 @@
 use crate::{clock, config::Config, identity, steam::SteamResolver};
 use anyhow::{Context, Result};
-use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
+use jiff::civil::Date;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::Serialize;
 mod focus_policy;
@@ -1241,29 +1241,28 @@ impl Storage {
 
     pub fn totals_for_today(&self) -> Result<Vec<AppTotals>> {
         let now = clock::local_now();
-        let start = Local
-            .with_ymd_and_hms(now.year(), now.month(), now.day(), 0, 0, 0)
-            .single()
+        let start = crate::clock::day_start(now.date())
             .context("failed to compute local day start")?
-            .timestamp();
-        self.totals_between(start, now.timestamp())
+            .timestamp()
+            .as_second();
+        self.totals_between(start, now.timestamp().as_second())
     }
 
     pub fn totals_for_week(&self) -> Result<Vec<AppTotals>> {
         let now = clock::local_now();
-        let days_from_monday = now.weekday().num_days_from_monday() as i64;
-        let today_start = Local
-            .with_ymd_and_hms(now.year(), now.month(), now.day(), 0, 0, 0)
-            .single()
-            .context("failed to compute local day start")?;
+        let days_from_monday = now.weekday().to_monday_zero_offset() as i64;
+        let today_start =
+            crate::clock::day_start(now.date()).context("failed to compute local day start")?;
         self.totals_between(
-            (today_start - chrono::Duration::days(days_from_monday)).timestamp(),
-            now.timestamp(),
+            (today_start - jiff::Span::new().days(days_from_monday))
+                .timestamp()
+                .as_second(),
+            now.timestamp().as_second(),
         )
     }
 
     pub fn totals_all_time(&self) -> Result<Vec<AppTotals>> {
-        let now = clock::local_now().timestamp();
+        let now = clock::local_now().timestamp().as_second();
         let start: i64 = self
             .conn
             .query_row("SELECT MIN(started_at) FROM intervals", [], |row| {
@@ -1277,45 +1276,37 @@ impl Storage {
 
     pub fn daily_totals(&self, days: u32) -> Result<Vec<DayTotals>> {
         let now = clock::local_now();
-        let today_start = Local
-            .with_ymd_and_hms(now.year(), now.month(), now.day(), 0, 0, 0)
-            .single()
-            .context("failed to compute local day start")?;
+        let today_start =
+            crate::clock::day_start(now.date()).context("failed to compute local day start")?;
         let days = days.max(1) as usize;
-        let range_start = today_start - chrono::Duration::days(days.saturating_sub(1) as i64);
-        self.daily_totals_from(range_start, days, now.timestamp())
+        let range_start =
+            today_start.checked_sub(jiff::Span::new().try_days(days.saturating_sub(1) as i64)?)?;
+        self.daily_totals_from(range_start, days, now.timestamp().as_second())
     }
 
     pub fn daily_totals_for_local_dates(
         &self,
-        start_date: chrono::NaiveDate,
+        start_date: jiff::civil::Date,
         days: usize,
         query_end: i64,
     ) -> Result<Vec<DayTotals>> {
-        let range_start = Local
-            .from_local_datetime(
-                &start_date
-                    .and_hms_opt(0, 0, 0)
-                    .context("invalid daily totals start date")?,
-            )
-            .single()
-            .context("failed to compute local daily totals start")?;
+        let range_start = crate::clock::day_start(start_date)?;
         self.daily_totals_from(range_start, days.max(1), query_end)
     }
 
     fn daily_totals_from(
         &self,
-        range_start: chrono::DateTime<Local>,
+        range_start: jiff::ZonedDateTime,
         days: usize,
         query_end: i64,
     ) -> Result<Vec<DayTotals>> {
-        let range_start_date = range_start.date_naive();
+        let range_start_date = range_start.date();
         let mut output = (0..days)
             .map(|offset| {
-                let start = range_start_date + chrono::Duration::days(offset as i64);
+                let start = range_start_date + jiff::Span::new().days(offset as i64);
                 DayTotals {
-                    date: start.format("%Y-%m-%d").to_string(),
-                    label: start.format("%b %-d").to_string(),
+                    date: start.strftime("%Y-%m-%d").to_string(),
+                    label: start.strftime("%b %-d").to_string(),
                     focused_seconds: 0,
                     open_seconds: 0,
                     elapsed_seconds: 0,
@@ -1341,13 +1332,16 @@ impl Storage {
             ",
         )?;
         let intervals = stmt
-            .query_map(params![range_start.timestamp(), query_end], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })?
+            .query_map(
+                params![range_start.timestamp().as_second(), query_end],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         for (kind, started_at, ended_at) in intervals {
@@ -1377,13 +1371,16 @@ impl Storage {
             ",
         )?;
         let session_intervals = stmt
-            .query_map(params![range_start.timestamp(), query_end], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })?
+            .query_map(
+                params![range_start.timestamp().as_second(), query_end],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         for (kind, started_at, ended_at) in session_intervals {
@@ -1413,13 +1410,16 @@ impl Storage {
             ",
         )?;
         let unobserved_intervals = stmt
-            .query_map(params![range_start.timestamp(), query_end], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })?
+            .query_map(
+                params![range_start.timestamp().as_second(), query_end],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         for (kind, started_at, ended_at) in unobserved_intervals {
@@ -1436,7 +1436,8 @@ impl Storage {
             }
         }
 
-        let observations = self.observation_windows(range_start.timestamp(), query_end)?;
+        let observations =
+            self.observation_windows(range_start.timestamp().as_second(), query_end)?;
         for (index, window) in boundaries.windows(2).enumerate() {
             let elapsed = query_end.min(window[1]) - window[0];
             output[index].elapsed_seconds = elapsed.max(0);
@@ -1455,36 +1456,17 @@ impl Storage {
     }
 
     pub fn totals_for_date_range(&self, from: &str, to: &str) -> Result<Vec<AppTotals>> {
-        let start_date = chrono::NaiveDate::parse_from_str(from, "%Y-%m-%d")
+        let start_date = jiff::civil::Date::strptime("%Y-%m-%d", from)
             .with_context(|| format!("invalid --from date {from:?}, expected YYYY-MM-DD"))?;
-        let end_date = chrono::NaiveDate::parse_from_str(to, "%Y-%m-%d")
+        let end_date = jiff::civil::Date::strptime("%Y-%m-%d", to)
             .with_context(|| format!("invalid --to date {to:?}, expected YYYY-MM-DD"))?;
 
         if end_date < start_date {
             anyhow::bail!("--to must be on or after --from");
         }
 
-        let start = Local
-            .from_local_datetime(
-                &start_date
-                    .and_hms_opt(0, 0, 0)
-                    .context("invalid start date")?,
-            )
-            .single()
-            .context("failed to compute local range start")?
-            .timestamp();
-        let end = Local
-            .from_local_datetime(
-                &end_date
-                    .succ_opt()
-                    .context("date range end overflow")?
-                    .and_hms_opt(0, 0, 0)
-                    .context("invalid end date")?,
-            )
-            .single()
-            .context("failed to compute local range end")?
-            .timestamp();
-
+        let start = local_midnight_timestamp(start_date)?;
+        let end = local_midnight_timestamp(end_date.tomorrow()?)?;
         self.totals_between(start, end)
     }
 
@@ -1843,10 +1825,10 @@ impl Storage {
         let boundaries = local_midnight_boundaries(range_start_date, days)?;
         let labels = (0..days)
             .map(|offset| {
-                let day = range_start_date + chrono::Duration::days(offset as i64);
+                let day = range_start_date + jiff::Span::new().days(offset as i64);
                 (
-                    day.format("%Y-%m-%d").to_string(),
-                    day.format("%b %-d").to_string(),
+                    day.strftime("%Y-%m-%d").to_string(),
+                    day.strftime("%b %-d").to_string(),
                 )
             })
             .collect::<Vec<_>>();
@@ -3660,10 +3642,8 @@ fn ensure_row_was_closeable(conn: &Connection, table: &str, id: i64, updated: us
 }
 
 fn local_timestamp(timestamp: i64) -> String {
-    Local
-        .timestamp_opt(timestamp, 0)
-        .single()
-        .map(|time| time.format("%Y-%m-%d %H:%M:%S %:z").to_string())
+    crate::clock::local_at(timestamp)
+        .map(|time| time.strftime("%Y-%m-%d %H:%M:%S %:z").to_string())
         .unwrap_or_else(|| timestamp.to_string())
 }
 
@@ -3701,18 +3681,14 @@ fn trim_table_start(tx: &Transaction<'_>, table: &str, cutoff: i64) -> rusqlite:
     tx.execute(&sql, params![cutoff]).map(|rows| rows as i64)
 }
 
-fn local_day_range(start: i64, end: i64) -> Result<(NaiveDate, usize)> {
-    let start_local = Local
-        .timestamp_opt(start, 0)
-        .single()
-        .context("failed to compute local start timestamp")?;
-    let end_local = Local
-        .timestamp_opt(end.saturating_sub(1).max(start), 0)
-        .single()
+fn local_day_range(start: i64, end: i64) -> Result<(Date, usize)> {
+    let start_local =
+        crate::clock::local_at(start).context("failed to compute local start timestamp")?;
+    let end_local = crate::clock::local_at(end.saturating_sub(1).max(start))
         .context("failed to compute local end timestamp")?;
-    let start_date = start_local.date_naive();
-    let end_date = end_local.date_naive();
-    let days = (end_date - start_date).num_days().max(0) as usize + 1;
+    let start_date = start_local.date();
+    let end_date = end_local.date();
+    let days = (end_date - start_date).get_days().max(0) as usize + 1;
     Ok((start_date, days))
 }
 
@@ -3751,37 +3727,22 @@ fn add_hourly_focus_rollup(totals: &mut BTreeMap<(u32, u32), i64>, started_at: i
     }
 }
 
-fn local_midnight_boundaries(start_date: NaiveDate, days: usize) -> Result<Vec<i64>> {
+fn local_midnight_boundaries(start_date: Date, days: usize) -> Result<Vec<i64>> {
     (0..=days)
-        .map(|offset| local_midnight_timestamp(start_date + chrono::Duration::days(offset as i64)))
+        .map(|offset| local_midnight_timestamp(start_date + jiff::Span::new().days(offset as i64)))
         .collect()
 }
 
-fn local_midnight_timestamp(date: NaiveDate) -> Result<i64> {
-    let naive = date
-        .and_hms_opt(0, 0, 0)
-        .context("invalid local midnight")?;
-    match Local.from_local_datetime(&naive) {
-        chrono::LocalResult::Single(time) => Ok(time.timestamp()),
-        chrono::LocalResult::Ambiguous(earliest, _) => Ok(earliest.timestamp()),
-        chrono::LocalResult::None => {
-            let mut candidate = naive;
-            for _ in 0..180 {
-                candidate += chrono::Duration::minutes(1);
-                match Local.from_local_datetime(&candidate) {
-                    chrono::LocalResult::Single(time) => return Ok(time.timestamp()),
-                    chrono::LocalResult::Ambiguous(earliest, _) => return Ok(earliest.timestamp()),
-                    chrono::LocalResult::None => {}
-                }
-            }
-            anyhow::bail!("failed to compute local midnight")
-        }
-    }
+fn local_midnight_timestamp(date: Date) -> Result<i64> {
+    crate::activity::midnight(date)
 }
 
 fn local_weekday_hour(timestamp: i64) -> Option<(u32, u32)> {
-    let local = Local.timestamp_opt(timestamp, 0).single()?;
-    Some((local.weekday().num_days_from_monday(), local.hour()))
+    let local = crate::clock::local_at(timestamp)?;
+    Some((
+        local.weekday().to_monday_zero_offset() as u32,
+        local.hour() as u32,
+    ))
 }
 
 fn next_local_hour_change(cursor: i64, ended_at: i64, key: (u32, u32)) -> i64 {
@@ -3815,7 +3776,7 @@ mod tests {
     };
     use crate::config::{Config, TitleCapture};
     use crate::steam::SteamResolver;
-    use chrono::{Datelike, Local, TimeZone};
+
     use rusqlite::{Connection, params};
     use std::time::{Duration as StdDuration, Instant};
 
@@ -4717,7 +4678,7 @@ mod tests {
                 let sql_now: i64 = reader
                     .conn
                     .query_row("SELECT nagori_now()", [], |r| r.get(0))?;
-                assert_eq!(sql_now, pinned.timestamp());
+                assert_eq!(sql_now, pinned.as_second());
                 assert!(
                     export
                         .raw
@@ -5346,20 +5307,21 @@ mod tests {
         let db = dir.path().join("test.db");
         let config = Config::default();
         let storage = Storage::open(Some(&db), &config).unwrap();
-        let date = Local::now().date_naive();
-        let day_start = Local
-            .from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
-            .single()
-            .unwrap();
-        let started_at = (day_start + chrono::Duration::hours(1)).timestamp();
-        let ended_at = (day_start + chrono::Duration::hours(2)).timestamp();
+        let date = jiff::ZonedDateTime::now().date();
+        let day_start = crate::clock::at_local(date.at(0, 0, 0, 0)).unwrap();
+        let started_at = (&day_start + jiff::Span::new().hours(1))
+            .timestamp()
+            .as_second();
+        let ended_at = (&day_start + jiff::Span::new().hours(2))
+            .timestamp()
+            .as_second();
         let observed = storage
             .start_interval(
                 IntervalKind::Focused,
                 "editor",
                 None,
                 None,
-                day_start.timestamp(),
+                day_start.timestamp().as_second(),
             )
             .unwrap();
         storage.close_interval(observed, started_at).unwrap();
@@ -5423,14 +5385,15 @@ mod tests {
         let db = dir.path().join("test.db");
         let config = Config::default();
         let storage = Storage::open(Some(&db), &config).unwrap();
-        let now = Local::now();
-        let today_start = Local
-            .with_ymd_and_hms(now.year(), now.month(), now.day(), 0, 0, 0)
-            .single()
-            .unwrap();
-        let yesterday_start = today_start - chrono::Duration::days(1);
-        let started_at = (yesterday_start + chrono::Duration::hours(1)).timestamp();
-        let ended_at = (yesterday_start + chrono::Duration::hours(2)).timestamp();
+        let now = jiff::ZonedDateTime::now();
+        let today_start = crate::clock::day_start(now.date()).unwrap();
+        let yesterday_start = today_start - jiff::Span::new().days(1);
+        let started_at = (&yesterday_start + jiff::Span::new().hours(1))
+            .timestamp()
+            .as_second();
+        let ended_at = (&yesterday_start + jiff::Span::new().hours(2))
+            .timestamp()
+            .as_second();
 
         let focused = storage
             .start_interval(IntervalKind::Focused, "ghostty", None, None, started_at)
@@ -5449,15 +5412,20 @@ mod tests {
         let db = dir.path().join("test.db");
         let config = Config::default();
         let storage = Storage::open(Some(&db), &config).unwrap();
-        let started_at = Local::now().timestamp() - 60;
+        let _time = crate::clock::ReportTime::pin();
+        let now = crate::clock::local_now();
+        let started_at = crate::clock::unix_now() - 60;
 
         storage
             .start_interval(IntervalKind::Focused, "ghostty", None, None, started_at)
             .unwrap();
 
         let days = storage.daily_totals(1).unwrap();
-        assert!(days[0].focused_seconds >= 60);
-        assert!(days[0].focused_seconds < 120);
+        let midnight = crate::activity::midnight(now.date()).unwrap();
+        assert_eq!(
+            days[0].focused_seconds,
+            crate::clock::unix_now() - started_at.max(midnight)
+        );
     }
 
     #[test]
@@ -5466,20 +5434,21 @@ mod tests {
         let db = dir.path().join("test.db");
         let config = Config::default();
         let storage = Storage::open(Some(&db), &config).unwrap();
-        let date = Local::now().date_naive();
-        let day_start = Local
-            .from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
-            .single()
-            .unwrap();
-        let started_at = (day_start + chrono::Duration::hours(1)).timestamp();
-        let ended_at = (day_start + chrono::Duration::hours(2)).timestamp();
+        let date = jiff::ZonedDateTime::now().date();
+        let day_start = crate::clock::at_local(date.at(0, 0, 0, 0)).unwrap();
+        let started_at = (&day_start + jiff::Span::new().hours(1))
+            .timestamp()
+            .as_second();
+        let ended_at = (&day_start + jiff::Span::new().hours(2))
+            .timestamp()
+            .as_second();
         let observed = storage
             .start_interval(
                 IntervalKind::Focused,
                 "editor",
                 None,
                 None,
-                day_start.timestamp(),
+                day_start.timestamp().as_second(),
             )
             .unwrap();
         storage.close_interval(observed, started_at).unwrap();

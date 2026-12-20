@@ -51,7 +51,11 @@ Custom names use the `alias` field under each app in `[apps]`. The report filter
 
 ### Viewer preferences
 
-The viewer stores the opening view and period, last selected tab, Mosaic layout, Zen attribution, wallpaper palette mode and reduced-motion setting in `$XDG_CONFIG_HOME/nagori/viewer.json`. It writes that file atomically with owner-only permissions. It stores no dates, queries, app names or sites there. Launch flags apply to that session. A custom database or collector configuration path isolates the viewer from normal preferences. System reduced motion takes priority.
+Under **General → History**, turn on **Smooth brief switches** to ignore accidental focus changes as you move the pointer across windows. After an app has focus for at least three seconds, consecutive visits under three seconds count toward that app. For example, ten seconds in an editor, two in a terminal and five back in the editor appear as one 17-second visit. A three-second visit still counts as a switch.
+
+This option starts off. It applies to the graphs, Replay, Memories, calendar, shelf and keepsakes. It resets at local midnight, at a gap in visible focus and at a separate Zen site. Recorded website intervals, overall focus time, open time and the original database stay unchanged. Turn it off to see the original visits. The CLI accepts `--smooth-switches` on `flow` and `memories`.
+
+The viewer stores the opening view and period, last selected tab, Mosaic layout, switch smoothing, Zen attribution, wallpaper palette mode and reduced-motion setting in `$XDG_CONFIG_HOME/nagori/viewer.json`. It writes that file atomically with owner-only permissions. It stores no dates, queries, app names or sites there. Launch flags apply to that session. A custom database or collector configuration path isolates the viewer from normal preferences. System reduced motion takes priority.
 
 Colors follow familiar apps within the session as their rankings change, subject to the available palette. Replay, Night Sky and Bloom share previous, play and next buttons. Switching between them carries the timeline position and pause state. The dot on the timeline takes the active app’s color. In a gap Replay seeks to the next recorded visit where possible. Other graphs retain the timeline marker while you explore the same selection. Continuous motion follows the display refresh rate up to 144 Hz and pauses when the window is hidden or Qt reports it is no longer exposed.
 
@@ -108,12 +112,16 @@ Press **M** or **7**, or launch with `./nagori --view memories`. The date at the
 
 - Use Left and Right to browse or **R** to shuffle. Press **Enter** or **Replay moment** to open the recorded visit. **Alt+Up** returns to your place in the album.
 - Each bright bead represents a day with matching focus. The star marks the selected day. The moving lights illustrate the story. Hover a bar to see the date, duration and corresponding bead. Click a bar with activity to replay that day.
-- The chart shows up to 29 dates around the visit, shifted to fit inside the album. Heights compare daily focus for the featured app, both apps for a pair, or all apps for a rabbit hole. A small rounded mark means zero matching focus. A dash means no coverage.
+- Most charts show up to 29 dates around the visit. Then and now shows two groups of 28 dates, with a break between periods. The labels under the groups give their start dates and totals. The left and right loops of the illustration represent those periods. The wider loop marks the larger share of recorded focus. Replay opens a long visit from that period. Heights compare daily focus for the featured app, both apps for a pair, or all apps for a rabbit hole. A small rounded mark means zero matching focus. A dash means no coverage.
 
-Nagori selects up to 18 memories from foreground visits, starting on the same date a year earlier and including the end date. For February 29 it looks back 365 days and skips the anniversary. It uses only recorded observations. A gap in tracking cannot tell you whether you used an app.
+Nagori selects up to 18 memories, with at most two of each kind. When it has at least six candidate dates it shows each day once and features each name at most twice. The album covers the same date a year earlier through the selected end date. For February 29 it looks back 365 days. First visits and comparisons can reach further back into visible history. It uses only recorded observations. A gap in tracking cannot tell you whether you used an app.
 
 | Memory | Evidence |
 | --- | --- |
+| The first visit · Anniversary | The first recorded visit to an app in visible history. On its anniversary, the album can take you back several years. The date must match exactly, including February 29. |
+| Longest evening | The featured app’s highest recorded focus between 6 pm and midnight across completed evenings in this album. |
+| Weekend record | The featured app’s highest Saturday and Sunday total, with coverage on both days. Both kinds of record require at least 30 minutes and another period with focus in the same app. |
+| Then and now | An app’s share of all recorded focus changed by at least three percentage points between the first 28 days and the last 28 completed days. The periods must be separate and each needs at least seven days with coverage. |
 | On this day | The longest visit on the anniversary date. |
 | Old friends | Two consecutive recorded dates for an app at least 14 days apart, with a minute or more on each date. |
 | In tandem | At least two direct switches in each direction in a day. Exchanges concentrated on one date get more weight. |
@@ -123,6 +131,13 @@ Nagori selects up to 18 memories from foreground visits, starting on the same da
 | A moment in time | A single long visit, available even with a short history. |
 
 The read-only CLI report is `nagori-cli memories --through YYYY-MM-DD`. Add `--zen-sites` to include confirmed Zen domains when permitted. Unidentified sites never headline a memory. Reports include app labels, visit times and nearby daily totals. Treat them as private. Nagori calculates the album locally on demand and does not save a separate copy.
+
+### Save a keepsake
+
+Choose the download icon beside Settings or press **Ctrl+E**. In Memories, this uses the day of the replayable visit. In a graph, it uses the whole visible period, even if you have selected one app. Choose **Vinyl**, **Bloom** or **Stained Glass**, review the still preview and choose **Save animation**.
+
+The five-second loop is a 720 × 720 animated WebP. It needs Qt’s WebP image plugin. Saving happens locally. Cancelling leaves an existing file intact. The artwork shows relative activity, colors and the period type. It omits app names, domains, dates and clock times. Export is unavailable in presentation mode.
+
 
 ## Presentation mode
 

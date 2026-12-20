@@ -75,20 +75,20 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    if let Commands::Memories { through, zen_sites } = &cli.command {
+    if let Commands::Memories { through, options } = &cli.command {
         let path = cli
             .config
             .unwrap_or_else(nagori::config::existing_config_path);
         let config = Config::load(Some(&path))?;
         let storage = Storage::open_read_only(cli.database.as_deref(), &config)?;
-        return cli::print_json(&nagori::flow::memories::report(
-            &storage, &config, *through, *zen_sites,
+        return cli::print_json(&nagori::flow::memories::report_with_options(
+            &storage, &config, *through, *options,
         )?);
     }
     if let Commands::Flow {
         from,
         through,
-        zen_sites,
+        options,
     } = &cli.command
     {
         let path = cli
@@ -96,8 +96,8 @@ async fn main() -> Result<()> {
             .unwrap_or_else(nagori::config::existing_config_path);
         let config = Config::load(Some(&path))?;
         let storage = Storage::open_read_only(cli.database.as_deref(), &config)?;
-        return cli::print_json(&nagori::flow::report_with_sites(
-            &storage, &config, *from, *through, *zen_sites,
+        return cli::print_json(&nagori::flow::report_with_options(
+            &storage, &config, *from, *through, *options,
         )?);
     }
     let config = Config::load(cli.config.as_deref())?;

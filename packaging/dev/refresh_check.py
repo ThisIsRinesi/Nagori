@@ -28,6 +28,7 @@ def exercise(root, folder):
     w.show()
     ready(w)
     counts = []
+    memory = []
     try:
         for minute in range(1440):
             if minute % 60 == 0:
@@ -48,9 +49,17 @@ def exercise(root, folder):
             if minute % 60 == 59:
                 QTest.qWait(20)
                 counts.append(len(w.findChildren(QWidget)))
-                require(not w.findChildren(QProcess), "Retained backend process")
+                # Settings owns a persistent, dormant reader for About. Every
+                # temporary report process must still have been destroyed.
+                for process in w.findChildren(QProcess):
+                    require(process is w.panel.version_reader
+                            and process.state() == QProcess.ProcessState.NotRunning,
+                            "Retained backend process")
+                status = Path("/proc/self/status").read_text()
+                memory.append(int(status.split("VmRSS:")[1].split()[0]) // 1024)
         require(max(counts) - min(counts) < 10, f"Widget growth {counts}")
         print("1440 accelerated refreshes, widget counts", counts)
+        print("Hourly resident memory in MiB", memory)
     finally:
         w.close()
         app.processEvents()

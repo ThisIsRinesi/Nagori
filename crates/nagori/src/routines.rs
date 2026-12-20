@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use anyhow::Result;
-use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Timelike};
+use jiff::civil::Date;
 use std::collections::BTreeSet;
 
 const DAYS: usize = 56;
@@ -31,24 +31,26 @@ struct Window {
     domain: u64,
 }
 pub(crate) struct Calendar {
-    start: NaiveDate,
-    end: NaiveDate,
+    start: Date,
+    end: Date,
     from: i64,
     to: i64,
     windows: Vec<Window>,
     masks: [u64; 10],
     dates: Vec<String>,
 }
-fn buckets(start: NaiveDate, from: i64, to: i64, mut consume: impl FnMut(usize, i64)) {
+fn buckets(start: Date, from: i64, to: i64, mut consume: impl FnMut(usize, i64)) {
     let mut cursor = from;
     while cursor < to {
-        let Some(local) = Local.timestamp_opt(cursor, 0).single() else {
+        let Some(local) = crate::clock::local_at(cursor) else {
             break;
         };
-        let day = (local.date_naive() - start).num_days();
+        let day = (local.date() - start).get_days();
         let bin = local.hour() as usize * 4 + local.minute() as usize / 15;
-        let next = (cursor + 900 - i64::from(local.minute() % 15 * 60 + local.second())).min(to);
-        if (0..DAYS as i64).contains(&day) {
+        let next = (cursor + 900
+            - (i64::from(local.minute() % 15) * 60 + i64::from(local.second())))
+        .min(to);
+        if (0..DAYS as i32).contains(&day) {
             consume(day as usize * BINS + bin, next - cursor);
         }
         cursor = next;
@@ -70,8 +72,8 @@ fn window_sum(sums: &[i64], day: usize, start: usize, width: usize) -> i64 {
 }
 
 impl Calendar {
-    pub fn new(end: NaiveDate, app: &Coverage, domain: &Coverage) -> Result<Self> {
-        let start = end - Duration::days(DAYS as i64);
+    pub fn new(end: Date, app: &Coverage, domain: &Coverage) -> Result<Self> {
+        let start = end - jiff::Span::new().days(DAYS as i64);
         let from = midnight(start)?;
         let to = midnight(end)?;
         let mut elapsed = vec![0; SIZE];
@@ -116,8 +118,8 @@ impl Calendar {
         let mut masks = [0; 10];
         let mut dates = Vec::new();
         for day in 0..DAYS {
-            let date = start + Duration::days(day as i64);
-            let weekday = date.weekday().num_days_from_monday() as usize;
+            let date = start + jiff::Span::new().days(day as i64);
+            let weekday = date.weekday().to_monday_zero_offset() as usize;
             masks[0] |= 1 << day;
             masks[if weekday < 5 { 1 } else { 2 }] |= 1 << day;
             masks[3 + weekday] |= 1 << day;
@@ -274,10 +276,10 @@ fn prediction_windows(
     now: i64,
     imminent: bool,
 ) -> Vec<Prediction> {
-    let Some(local_now) = Local.timestamp_opt(now, 0).single() else {
+    let Some(local_now) = crate::clock::local_at(now) else {
         return Vec::new();
     };
-    let today = local_now.date_naive();
+    let today = local_now.date();
     if today != calendar.end {
         return Vec::new();
     }
@@ -302,11 +304,11 @@ fn prepare_starts(calendar: &Calendar, visits: &[Visit]) -> Option<StartHistory>
         {
             continue;
         }
-        let Some(at) = Local.timestamp_opt(visit.start, 0).single() else {
+        let Some(at) = crate::clock::local_at(visit.start) else {
             continue;
         };
-        let day = (at.date_naive() - calendar.start).num_days();
-        if !(0..DAYS as i64).contains(&day) {
+        let day = (at.date() - calendar.start).get_days();
+        if !(0..DAYS as i32).contains(&day) {
             continue;
         }
         let bin = at.hour() as usize * 4 + at.minute() as usize / 15;
@@ -353,10 +355,10 @@ fn prediction_windows_prepared(
     imminent: bool,
     history: &StartHistory,
 ) -> Vec<Prediction> {
-    let Some(local_now) = Local.timestamp_opt(now, 0).single() else {
+    let Some(local_now) = crate::clock::local_at(now) else {
         return Vec::new();
     };
-    let today = local_now.date_naive();
+    let today = local_now.date();
     if today != calendar.end {
         return Vec::new();
     }
@@ -372,25 +374,23 @@ fn prediction_windows_prepared(
         };
         let start_minute = window.start as u32 * 15;
         let anchor_day = if imminent && local_now.hour() == 0 && start_minute >= 23 * 60 {
-            today - Duration::days(1)
+            today - jiff::Span::new().days(1)
         } else if imminent && local_now.hour() == 23 && start_minute < 60 {
-            today + Duration::days(1)
+            today + jiff::Span::new().days(1)
         } else {
             today
         };
-        let weekday = anchor_day.weekday().num_days_from_monday() as usize;
-        let naive_start = anchor_day
-            .and_hms_opt(start_minute / 60, start_minute % 60, 0)
-            .unwrap();
-        let naive_end = naive_start + Duration::hours(1);
+        let weekday = anchor_day.weekday().to_monday_zero_offset() as usize;
+        let naive_start = anchor_day.at((start_minute / 60) as i8, (start_minute % 60) as i8, 0, 0);
+        let naive_end = naive_start + jiff::Span::new().hours(1);
         // Ambiguous or missing local times should not become a precise prediction.
         let (Some(begin), Some(end)) = (
-            Local.from_local_datetime(&naive_start).single(),
-            Local.from_local_datetime(&naive_end).single(),
+            crate::clock::at_local(naive_start),
+            crate::clock::at_local(naive_end),
         ) else {
             continue;
         };
-        if end.timestamp() - begin.timestamp() != 3600 {
+        if end.timestamp().as_second() - begin.timestamp().as_second() != 3600 {
             continue;
         }
         // Reuse per-date window evidence across the overlapping cohorts.
@@ -470,9 +470,9 @@ fn prediction_windows_prepared(
                 }
                 let minutes = stamps
                     .iter()
-                    .filter_map(|s| Local.timestamp_opt(*s, 0).single())
+                    .filter_map(|s| crate::clock::local_at(*s))
                     .map(|at| {
-                        let minute = at.hour() * 60 + at.minute();
+                        let minute = at.hour() as u32 * 60 + at.minute() as u32;
                         if minute < start_minute {
                             minute + 1440
                         } else {
@@ -491,18 +491,21 @@ fn prediction_windows_prepared(
                     analytics::clock_range(start_minute, start_minute + 60)
                 };
                 let expected_day = if middle < start_minute {
-                    anchor_day + Duration::days(1)
+                    anchor_day + jiff::Span::new().days(1)
                 } else {
                     anchor_day
                 };
                 if !imminent && expected_day != today {
                     continue;
                 }
-                let expected = expected_day
-                    .and_hms_opt(middle / 60, middle % 60, 0)
-                    .and_then(|naive| Local.from_local_datetime(&naive).single())
-                    .map(|at| at.timestamp())
-                    .unwrap_or(begin.timestamp());
+                let expected = crate::clock::at_local(expected_day.at(
+                    (middle / 60) as i8,
+                    (middle % 60) as i8,
+                    0,
+                    0,
+                ))
+                .map(|at| at.timestamp().as_second())
+                .unwrap_or(begin.timestamp().as_second());
                 let status = if recent { "recent" } else { "established" };
                 let eligible_dates = calendar.dates(mask);
                 candidates.push(Insight {
@@ -521,7 +524,7 @@ fn prediction_windows_prepared(
                         activity_kind: Some(kind.into()), activity_key: Some(key.into()), app_label: Some(label.into()),
                         occurrence_count: Some(count), eligible_count: Some(sample), matching_dates: Some(calendar.dates(matches)),
                         period_start_date: eligible_dates.first().cloned(), period_end_date: eligible_dates.last().cloned(),
-                        display_until: Some(end.timestamp()), expected_start: Some(expected),
+                        display_until: Some(end.timestamp().as_second()), expected_start: Some(expected),
                         routine: Some(RoutineEvidence { cadence: cadence(cohort), status: status.into(), start_minute,
                             end_minute: (start_minute + 60) % 1440, timing_basis: "visit-start".into(), eligible_dates,
                             visit_start_window: None }),
@@ -562,8 +565,8 @@ fn prediction_windows_prepared(
                     let median = item
                         .supporting
                         .expected_start
-                        .and_then(|ts| Local.timestamp_opt(ts, 0).single())
-                        .map(|at| at.hour() * 60 + at.minute())
+                        .and_then(crate::clock::local_at)
+                        .map(|at| at.hour() as u32 * 60 + at.minute() as u32)
                         .unwrap_or(routine.start_minute);
                     let midpoint = (routine.start_minute + 30) % 1440;
                     let gap = (i64::from(midpoint) - i64::from(median)).abs();
@@ -721,8 +724,9 @@ pub(crate) fn detect(
                     let start_minute = (w.start * 15) as u32;
                     let end_minute = ((w.start + w.width) * 15 % 1440) as u32;
                     let recent = length == 14;
-                    let baseline_start = (calendar.end - Duration::days(length as i64)).to_string();
-                    let baseline_end = (calendar.end - Duration::days(1)).to_string();
+                    let baseline_start =
+                        (calendar.end - jiff::Span::new().days(length as i64)).to_string();
+                    let baseline_end = (calendar.end - jiff::Span::new().days(1)).to_string();
                     let description = if basis == "usage" {
                         format!(
                             "Typical foreground use within this window: {}.",
@@ -1020,8 +1024,8 @@ mod tests {
         times: &[(usize, u32, u32)],
         coverage: Option<Vec<(i64, i64)>>,
     ) -> (Calendar, Vec<Slice>, Vec<Visit>) {
-        let end = NaiveDate::from_ymd_opt(2026, 9, 5).unwrap();
-        let start = end - Duration::days(56);
+        let end = Date::new(2026, 9, 5).unwrap();
+        let start = end - jiff::Span::new().days(56);
         let a = midnight(start).unwrap();
         let b = midnight(end).unwrap();
         let coverage = Coverage::new(coverage.unwrap_or_else(|| vec![(a, b)]));
@@ -1029,7 +1033,8 @@ mod tests {
         let mut intervals = Vec::new();
         let mut visits = Vec::new();
         for &(day, minute, length) in times {
-            let start = midnight(start + Duration::days(day as i64)).unwrap() + minute as i64 * 60;
+            let start =
+                midnight(start + jiff::Span::new().days(day as i64)).unwrap() + minute as i64 * 60;
             let end = start + length as i64 * 60;
             let index = intervals.len();
             intervals.push(Slice { start, end });
@@ -1050,8 +1055,8 @@ mod tests {
     }
     #[test]
     fn upcoming_visit_needs_repeated_starts_and_disappears_after_use() {
-        let end = Local::now().date_naive();
-        let first = end - Duration::days(56);
+        let end = jiff::ZonedDateTime::now().date();
+        let first = end - jiff::Span::new().days(56);
         let from = midnight(first).unwrap();
         let today = midnight(end).unwrap();
         let coverage = Coverage::new(vec![(from, today)]);
@@ -1059,7 +1064,7 @@ mod tests {
         let now = today + 19 * 3600 + 45 * 60;
         let mut visits = (0..56)
             .map(|day| {
-                let start = midnight(first + Duration::days(day)).unwrap() + 20 * 3600;
+                let start = midnight(first + jiff::Span::new().days(day)).unwrap() + 20 * 3600;
                 Visit {
                     start,
                     end: start + 1200,
@@ -1107,14 +1112,17 @@ mod tests {
     #[test]
     fn recent_pattern_is_tentative_and_unobserved_days_do_not_count_as_misses() {
         // Pin the cohort: a wall-clock weekday can legitimately select ten weekdays instead.
-        let end = NaiveDate::from_ymd_opt(2026, 10, 31).unwrap();
-        let first = end - Duration::days(56);
+        let end = Date::new(2026, 10, 31).unwrap();
+        let first = end - jiff::Span::new().days(56);
         let today = midnight(end).unwrap();
-        let observed = Coverage::new(vec![(midnight(end - Duration::days(14)).unwrap(), today)]);
+        let observed = Coverage::new(vec![(
+            midnight(end - jiff::Span::new().days(14)).unwrap(),
+            today,
+        )]);
         let calendar = Calendar::new(end, &observed, &observed).unwrap();
         let visits = (42..56)
             .map(|day| {
-                let start = midnight(first + Duration::days(day)).unwrap() + 20 * 3600;
+                let start = midnight(first + jiff::Span::new().days(day)).unwrap() + 20 * 3600;
                 Visit {
                     start,
                     end: start + 900,
@@ -1142,16 +1150,16 @@ mod tests {
     }
     #[test]
     fn walk_forward_replay_uses_only_prior_observed_starts() {
-        let first = NaiveDate::from_ymd_opt(2026, 7, 1).unwrap();
+        let first = Date::new(2026, 7, 1).unwrap();
         let mut hits = 0;
         for day in 1..56 {
-            let cutoff = first + Duration::days(day);
+            let cutoff = first + jiff::Span::new().days(day);
             let coverage =
                 Coverage::new(vec![(midnight(first).unwrap(), midnight(cutoff).unwrap())]);
             let calendar = Calendar::new(cutoff, &coverage, &coverage).unwrap();
             let visits = (0..day)
                 .map(|d| {
-                    let start = midnight(first + Duration::days(d)).unwrap() + 20 * 3600;
+                    let start = midnight(first + jiff::Span::new().days(d)).unwrap() + 20 * 3600;
                     Visit {
                         start,
                         end: start + 1200,
@@ -1177,7 +1185,7 @@ mod tests {
     }
     #[test]
     fn chronological_replay_scores_withheld_outcomes_and_expiry() {
-        let first = NaiveDate::from_ymd_opt(2026, 7, 1).unwrap();
+        let first = Date::new(2026, 7, 1).unwrap();
         for scenario in ["steady", "missed", "changed", "noise", "gaps"] {
             let minute = |day: i64| -> Option<i64> {
                 match scenario {
@@ -1190,14 +1198,14 @@ mod tests {
             let observed = |day: i64| scenario != "gaps" || day % 5 != 0;
             let (mut hits, mut misses, mut abstentions, mut excluded, mut error) = (0, 0, 0, 0, 0);
             for day in 28..70 {
-                let cutoff = first + Duration::days(day);
+                let cutoff = first + jiff::Span::new().days(day);
                 let coverage = Coverage::new(
                     (0..day)
                         .filter(|d| observed(*d))
                         .map(|d| {
                             (
-                                midnight(first + Duration::days(d)).unwrap(),
-                                midnight(first + Duration::days(d + 1)).unwrap(),
+                                midnight(first + jiff::Span::new().days(d)).unwrap(),
+                                midnight(first + jiff::Span::new().days(d + 1)).unwrap(),
                             )
                         })
                         .collect(),
@@ -1207,7 +1215,8 @@ mod tests {
                     .filter(|d| observed(*d))
                     .filter_map(|d| {
                         minute(d).map(|m| {
-                            let start = midnight(first + Duration::days(d)).unwrap() + m * 60;
+                            let start =
+                                midnight(first + jiff::Span::new().days(d)).unwrap() + m * 60;
                             Visit {
                                 start,
                                 end: start + 1200,

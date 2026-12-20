@@ -11,7 +11,7 @@ use crate::{
     multitasking::MultitaskingReport,
 };
 use anyhow::Result;
-use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
+use jiff::civil::Date;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
@@ -19,7 +19,7 @@ pub(crate) struct Block {
     pub(crate) app: String,
     pub(crate) start: i64,
     pub(crate) end: i64,
-    pub(crate) date: NaiveDate,
+    pub(crate) date: Date,
 }
 
 fn median(mut values: Vec<i64>) -> i64 {
@@ -50,8 +50,8 @@ pub(crate) fn blocks(context: &AnalysisContext, from: i64, to: i64) -> Result<Ve
             let gap = context.pauses.windows.partition_point(|(_, end)| *end <= x);
             for (mut start, end) in subtract_windows(&[(x, y)], &context.pauses.windows[gap..]) {
                 while start < end {
-                    let date = Local.timestamp_opt(start, 0).single().unwrap().date_naive();
-                    let stop = end.min(midnight(date + Duration::days(1))?);
+                    let date = crate::clock::local_at(start).unwrap().date();
+                    let stop = end.min(midnight(date + jiff::Span::new().days(1))?);
                     let app = identity::canonical_app_class(&interval.app_class);
                     if let Some(last) = out.last_mut()
                         && last.app == app
@@ -87,14 +87,14 @@ fn evidence(points: usize, minimum: usize, seconds: i64) -> InsightEvidence {
 pub(crate) fn history(
     context: &AnalysisContext,
     config: &Config,
-    cutoff: NaiveDate,
+    cutoff: Date,
     selector: Option<(&str, &str)>,
 ) -> Result<Vec<Insight>> {
     // App transitions cannot be inferred from website totals or browser titles.
     if selector.is_some_and(|(kind, _)| kind != "app") {
         return Ok(Vec::new());
     }
-    let from = cutoff - Duration::days(35);
+    let from = cutoff - jiff::Span::new().days(35);
     let blocks = blocks(context, midnight(from)?, midnight(cutoff)?)?;
     let mut out = Vec::new();
     if let Some(trend) = stretch_trend(context, config, &blocks, cutoff, selector)? {
@@ -114,10 +114,10 @@ fn stretch_trend(
     context: &AnalysisContext,
     config: &Config,
     blocks: &[Block],
-    cutoff: NaiveDate,
+    cutoff: Date,
     selector: Option<(&str, &str)>,
 ) -> Result<Option<Insight>> {
-    let mut days = BTreeMap::<NaiveDate, Vec<&Block>>::new();
+    let mut days = BTreeMap::<Date, Vec<&Block>>::new();
     for b in blocks {
         if selector.is_none_or(|(_, key)| key == b.app) {
             days.entry(b.date).or_default().push(b);
@@ -130,7 +130,7 @@ fn stretch_trend(
             || total < 1800
             || context
                 .observation
-                .covered(midnight(date)?, midnight(date + Duration::days(1))?)
+                .covered(midnight(date)?, midnight(date + jiff::Span::new().days(1))?)
                 < 4 * 3600
             || !context
                 .observation
@@ -140,7 +140,7 @@ fn stretch_trend(
         }
         samples.insert(date, median(list.iter().map(|b| b.end - b.start).collect()));
     }
-    let recent_start = cutoff - Duration::days(7);
+    let recent_start = cutoff - jiff::Span::new().days(7);
     let mut pairs = Vec::new();
     let mut baseline_dates = BTreeSet::new();
     let mut noise = Vec::new();
@@ -190,7 +190,7 @@ fn stretch_trend(
         evidence: evidence(pairs.len() + comparison.baseline_dates.len(), 12, blocks.iter().filter(|b| selector.is_none_or(|(_, key)| key == b.app)).map(|b| b.end-b.start).sum()),
         supporting: InsightSupport {
             activity_kind: selector.map(|_| "app".into()), activity_key: selector.map(|(_, key)| key.into()), app_label: label,
-            period_start_date: Some((cutoff - Duration::days(35)).to_string()), period_end_date: Some((cutoff - Duration::days(1)).to_string()),
+            period_start_date: Some((cutoff - jiff::Span::new().days(35)).to_string()), period_end_date: Some((cutoff - jiff::Span::new().days(1)).to_string()),
             matching_dates: Some(current_dates), comparison: Some(comparison),
             method: Some("Completed local days only. Each day needs five stretches, 30 minutes of focused use, four hours of observation, and 90% coverage between its first and last recorded stretch. Recent days are matched to at least two earlier instances of the same weekday. At least four recent and eight earlier days must qualify. A change must reach one minute, 25% of the baseline and twice the baseline's median absolute deviation; at least 75% of paired days must agree. Pauses and missing observation break stretches.".into()),
             ..Default::default()
@@ -201,11 +201,11 @@ fn stretch_trend(
 fn handoff(
     config: &Config,
     blocks: &[Block],
-    cutoff: NaiveDate,
+    cutoff: Date,
     selector: Option<(&str, &str)>,
 ) -> Option<Insight> {
-    let first = cutoff - Duration::days(28);
-    let mut pairs = BTreeMap::<(&str, &str), (usize, BTreeSet<NaiveDate>, i64)>::new();
+    let first = cutoff - jiff::Span::new().days(28);
+    let mut pairs = BTreeMap::<(&str, &str), (usize, BTreeSet<Date>, i64)>::new();
     for adjacent in blocks.windows(2) {
         let (a, b) = (&adjacent[0], &adjacent[1]);
         if a.date < first
@@ -246,7 +246,7 @@ fn handoff(
         supporting: InsightSupport {
             activity_kind: Some("app".into()), activity_key: Some(to.into()), app_label: Some(to_label),
             occurrence_count: Some(count), matching_dates: Some(days.iter().map(ToString::to_string).collect()),
-            period_start_date: Some(first.to_string()), period_end_date: Some((cutoff-Duration::days(1)).to_string()),
+            period_start_date: Some(first.to_string()), period_end_date: Some((cutoff-jiff::Span::new().days(1)).to_string()),
             method: Some("Only directly adjacent, observed app stretches count. Each side must last at least 30 seconds. Pauses, observation gaps, midnight and same-app title changes do not count as handoffs. At least six transitions on three distinct completed days are required; only the strongest pair is shown.".into()),
             ..Default::default()
         },
@@ -298,7 +298,7 @@ pub(crate) fn audio(
 fn contribution_sums(
     context: &AnalysisContext,
     blocks: &[Block],
-    pairs: &[(NaiveDate, NaiveDate)],
+    pairs: &[(Date, Date)],
 ) -> Option<BTreeMap<String, [i64; 2]>> {
     let mut domains = BTreeMap::<String, Vec<(i64, i64, String)>>::new();
     for (browser, interval) in &context.domains {
@@ -327,7 +327,7 @@ fn contribution_sums(
         });
     }
     let mut sums = BTreeMap::<String, [i64; 2]>::new();
-    let mut coverage = BTreeMap::<NaiveDate, [i64; 2]>::new();
+    let mut coverage = BTreeMap::<Date, [i64; 2]>::new();
     for block in blocks {
         for side in 0..2 {
             if !pairs
@@ -380,16 +380,16 @@ fn change_patterns(
     context: &AnalysisContext,
     config: &Config,
     blocks: &[Block],
-    cutoff: NaiveDate,
+    cutoff: Date,
     selector: Option<(&str, &str)>,
 ) -> Result<Vec<Insight>> {
     let mut pairs = Vec::new();
     for n in 1..=7 {
-        let recent = cutoff - Duration::days(n);
-        let previous = recent - Duration::days(7);
+        let recent = cutoff - jiff::Span::new().days(n);
+        let previous = recent - jiff::Span::new().days(7);
         if [recent, previous].iter().all(|d| {
             let a = midnight(*d).unwrap();
-            let b = midnight(*d + Duration::days(1)).unwrap();
+            let b = midnight(*d + jiff::Span::new().days(1)).unwrap();
             context.observation.eligible(a, b)
         }) {
             pairs.push((recent, previous));
@@ -414,7 +414,7 @@ fn change_patterns(
                 // Completed uninterrupted stays only, no fragments clipped by
                 // midnight, a pause, report cutoff, or observation loss.
                 if block.start > midnight(block.date)?
-                    && block.end < midnight(block.date + Duration::days(1))?
+                    && block.end < midnight(block.date + jiff::Span::new().days(1))?
                     && context.observation.covered(block.start - 1, block.end + 1)
                         == block.end - block.start + 2
                     && context.pauses.covered(block.start - 1, block.end + 1) == 0
@@ -552,14 +552,13 @@ fn return_loops(
 
 fn schedule_shift(
     blocks: &[Block],
-    pairs: &[(NaiveDate, NaiveDate)],
+    pairs: &[(Date, Date)],
     config: &Config,
     selector: Option<(&str, &str)>,
 ) -> Option<Insight> {
-    use chrono::Timelike;
     // Weighted circular center respects activity around midnight. A diffuse or
     // bimodal day has no meaningful single center and is excluded.
-    let center = |date: NaiveDate| -> Option<i64> {
+    let center = |date: Date| -> Option<i64> {
         let (mut x, mut y, mut seconds) = (0.0, 0.0, 0i64);
         for b in blocks
             .iter()
@@ -568,9 +567,12 @@ fn schedule_shift(
             let mut at = b.start;
             while at < b.end {
                 let stop = (at + 300).min(b.end);
-                let t = Local.timestamp_opt(at + (stop - at) / 2, 0).single()?;
-                let angle =
-                    f64::from(t.num_seconds_from_midnight()) / 86400.0 * std::f64::consts::TAU;
+                let t = crate::clock::local_at(at + (stop - at) / 2)?;
+                let angle = (f64::from(t.hour()) * 3600.0
+                    + f64::from(t.minute()) * 60.0
+                    + f64::from(t.second()))
+                    / 86400.0
+                    * std::f64::consts::TAU;
                 x += angle.cos() * (stop - at) as f64;
                 y += angle.sin() * (stop - at) as f64;
                 seconds += stop - at;
@@ -692,7 +694,7 @@ mod tests {
         assert!(handoff(&Config::default(), &recorded, cutoff, None).is_none());
         context
             .domains
-            .retain(|(_, i)| i.started_at >= midnight(cutoff - Duration::days(7)).unwrap());
+            .retain(|(_, i)| i.started_at >= midnight(cutoff - jiff::Span::new().days(7)).unwrap());
         assert!(
             change_patterns(&context, &Config::default(), &recorded, cutoff, None)
                 .unwrap()
@@ -735,7 +737,7 @@ mod tests {
                 .all(|d| d < &comparison.current_dates[0])
         );
         context.observation = Coverage::new(vec![(
-            midnight(cutoff - Duration::days(3)).unwrap(),
+            midnight(cutoff - jiff::Span::new().days(3)).unwrap(),
             midnight(cutoff).unwrap(),
         )]);
         assert!(
@@ -747,10 +749,10 @@ mod tests {
 
     #[test]
     fn return_loops_require_repeated_days_and_never_bridge_gaps() {
-        let date = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+        let date = Date::new(2026, 9, 1).unwrap();
         let mut items = Vec::new();
         for n in 0..3 {
-            let d = date + Duration::days(n);
+            let d = date + jiff::Span::new().days(n);
             let start = midnight(d).unwrap() + 36000;
             for offset in [0, 3600] {
                 for (app, a, b) in [
@@ -778,7 +780,7 @@ mod tests {
     fn clock_shift_requires_consistent_matched_days() {
         let (mut context, cutoff) = fixture(600);
         for i in &mut context.focus {
-            if i.started_at >= midnight(cutoff - Duration::days(7)).unwrap() {
+            if i.started_at >= midnight(cutoff - jiff::Span::new().days(7)).unwrap() {
                 i.started_at += 3600;
                 i.ended_at += 3600;
             }
@@ -793,22 +795,22 @@ mod tests {
         assert_eq!(shift.supporting.delta_seconds, Some(3600));
     }
 
-    fn fixture(recent: i64) -> (AnalysisContext, NaiveDate) {
-        let cutoff = NaiveDate::from_ymd_opt(2026, 9, 21).unwrap();
+    fn fixture(recent: i64) -> (AnalysisContext, Date) {
+        let cutoff = Date::new(2026, 9, 21).unwrap();
         let mut context = AnalysisContext {
             metadata: vec![],
             focus: vec![],
             domains: vec![],
             observation: Coverage::new(vec![(
-                midnight(cutoff - Duration::days(35)).unwrap(),
+                midnight(cutoff - jiff::Span::new().days(35)).unwrap(),
                 midnight(cutoff).unwrap(),
             )]),
             domain_observation: Coverage::new(vec![]),
             pauses: Coverage::new(vec![]),
-            scan_start: midnight(cutoff - Duration::days(35)).unwrap(),
+            scan_start: midnight(cutoff - jiff::Span::new().days(35)).unwrap(),
         };
         for n in 0..35 {
-            let date = cutoff - Duration::days(35 - n);
+            let date = cutoff - jiff::Span::new().days(35 - n);
             let duration = if n >= 28 { recent } else { 600 };
             let mut at = midnight(date).unwrap() + 9 * 3600;
             for i in 0..12 {
@@ -823,7 +825,7 @@ mod tests {
         }
         (context, cutoff)
     }
-    fn trend(context: &AnalysisContext, cutoff: NaiveDate) -> Option<Insight> {
+    fn trend(context: &AnalysisContext, cutoff: Date) -> Option<Insight> {
         history(context, &Config::default(), cutoff, None)
             .unwrap()
             .into_iter()
@@ -863,9 +865,10 @@ mod tests {
     #[test]
     fn missing_tracking_pauses_and_thin_history_do_not_make_a_trend() {
         let (mut context, cutoff) = fixture(1200);
-        let recent = midnight(cutoff - Duration::days(7)).unwrap();
+        let recent = midnight(cutoff - jiff::Span::new().days(7)).unwrap();
         context.focus.retain(|i| {
-            i.started_at < recent || i.started_at >= midnight(cutoff - Duration::days(3)).unwrap()
+            i.started_at < recent
+                || i.started_at >= midnight(cutoff - jiff::Span::new().days(3)).unwrap()
         });
         assert!(trend(&context, cutoff).is_none());
         let (mut context, cutoff) = fixture(1200);
@@ -886,7 +889,7 @@ mod tests {
     #[test]
     fn one_unusual_day_does_not_become_a_change() {
         let (mut context, cutoff) = fixture(600);
-        let day = midnight(cutoff - Duration::days(1)).unwrap();
+        let day = midnight(cutoff - jiff::Span::new().days(1)).unwrap();
         for i in &mut context.focus {
             if i.started_at >= day {
                 i.started_at = day + (i.started_at - day) * 2;
@@ -899,13 +902,9 @@ mod tests {
     fn inconsistent_recent_days_and_noisy_baselines_are_suppressed() {
         let (mut context, cutoff) = fixture(1200);
         for i in &mut context.focus {
-            let date = Local
-                .timestamp_opt(i.started_at, 0)
-                .single()
-                .unwrap()
-                .date_naive();
+            let date = crate::clock::local_at(i.started_at).unwrap().date();
             let anchor = midnight(date).unwrap() + 9 * 3600;
-            if date >= cutoff - Duration::days(4) {
+            if date >= cutoff - jiff::Span::new().days(4) {
                 i.started_at = anchor + (i.started_at - anchor) / 4;
                 i.ended_at = anchor + (i.ended_at - anchor) / 4;
             }
@@ -913,12 +912,8 @@ mod tests {
         assert!(trend(&context, cutoff).is_none());
         let (mut context, cutoff) = fixture(1200);
         for i in &mut context.focus {
-            let date = Local
-                .timestamp_opt(i.started_at, 0)
-                .single()
-                .unwrap()
-                .date_naive();
-            let n = (date - (cutoff - Duration::days(35))).num_days();
+            let date = crate::clock::local_at(i.started_at).unwrap().date();
+            let n = (date - (cutoff - jiff::Span::new().days(35))).get_days();
             if n < 28 {
                 let seconds = [300, 900, 2100, 600][n as usize / 7];
                 let anchor = midnight(date).unwrap() + 9 * 3600;
@@ -954,7 +949,7 @@ mod tests {
         let (mut context, cutoff) = fixture(600);
         context
             .focus
-            .retain(|i| i.started_at >= midnight(cutoff - Duration::days(1)).unwrap());
+            .retain(|i| i.started_at >= midnight(cutoff - jiff::Span::new().days(1)).unwrap());
         assert!(
             !history(&context, &Config::default(), cutoff, None)
                 .unwrap()
@@ -964,11 +959,11 @@ mod tests {
     }
     #[test]
     fn recording_a_short_visit_does_not_lower_recurring_handoff_thresholds() {
-        let first = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let first = Date::new(2026, 1, 1).unwrap();
         for seconds in [1, 10, 29, 30] {
             let mut blocks = Vec::new();
             for day in 0..3 {
-                let date = first + Duration::days(day);
+                let date = first + jiff::Span::new().days(day);
                 for offset in [3600, 7200] {
                     let at = midnight(date).unwrap() + offset;
                     blocks.push(Block {
@@ -986,7 +981,13 @@ mod tests {
                 }
             }
             assert_eq!(
-                handoff(&Config::default(), &blocks, first + Duration::days(3), None).is_some(),
+                handoff(
+                    &Config::default(),
+                    &blocks,
+                    first + jiff::Span::new().days(3),
+                    None
+                )
+                .is_some(),
                 seconds >= 30
             );
         }

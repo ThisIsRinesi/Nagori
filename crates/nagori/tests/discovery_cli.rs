@@ -369,7 +369,7 @@ fn source_inventory_is_explicit_bounded_and_never_reconciles_by_writing() {
 
 #[test]
 fn living_evaluation_concurrent_retry_and_immutable_evidence() {
-    use chrono::{Duration, NaiveDate};
+    use jiff::civil::Date;
     use nagori::{
         activity::midnight,
         config::Config,
@@ -382,10 +382,10 @@ fn living_evaluation_concurrent_retry_and_immutable_evidence() {
     let config = dir.path().join("synthetic.toml");
     fs::write(&config, "").unwrap();
     let mut telemetry = Storage::open(Some(&activity), &Config::default()).unwrap();
-    let from = NaiveDate::from_ymd_opt(2026, 3, 2).unwrap();
+    let from = Date::new(2026, 3, 2).unwrap();
     for n in 0..28 {
-        let a = midnight(from + Duration::days(n)).unwrap();
-        let b = midnight(from + Duration::days(n + 1)).unwrap();
+        let a = midnight(from + jiff::Span::new().days(n)).unwrap();
+        let b = midnight(from + jiff::Span::new().days(n + 1)).unwrap();
         let run = telemetry.start_daemon_run(a).unwrap();
         telemetry.finish_daemon_run(run.run_id, b).unwrap();
         let seconds = if n < 14 { 1000 } else { 6000 };

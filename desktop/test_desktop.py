@@ -12,6 +12,8 @@ from PySide6.QtWidgets import QApplication, QWidget
 from PySide6.QtTest import QTest
 from PySide6.QtCore import Qt, QElapsedTimer, QPointF, QRectF, QSize, QVariantAnimation
 
+from postcard import animation, ExportDialog, Postcard, STYLES
+from PySide6.QtGui import QImageReader, QImageWriter
 from preferences import Preferences
 from settings_panel import recording_details, AppRow, release_version
 from history import period, History, AppColors
@@ -1092,9 +1094,17 @@ class DesktopTests(TestCase):
                 day="2024-02-29",
                 at=start + 300,
                 names=["Application one", "Application two"],
-                trace=[None, 0, 300],
-                trace_from="2024-02-27",
-                marker=2,
+                trace=[300, None, 0, 0] * 14 if kind == "then-now" else [None, 0, 300],
+                trace_from="2023-01-01" if kind == "then-now" else "2024-02-27",
+                recent="2024-02-29",
+                marker=28 if kind == "then-now" else 2,
+                before=1200,
+                after=300,
+                before_total=2400,
+                after_total=3000,
+                years=2 if kind == "debut" else 0,
+                saturday="2024-02-24",
+                total=1200,
                 seconds=300,
                 days=4,
                 apps=3,
@@ -1117,6 +1127,56 @@ class DesktopTests(TestCase):
         self.wait_for_report(w)
         self.assertEqual(w.view, "Memories")
         return w
+
+    def test_comparison_trace_and_memory_export(self):
+        w = self.album_viewer(["then-now"])
+        trace = w.album.trace
+        self.assertEqual(trace.day(27), date(2023, 1, 28))
+        self.assertEqual(trace.day(28), date(2024, 2, 29))
+        self.assertIn("50.0%", w.album.detail.text())
+        self.assertIn("10.0%", w.album.detail.text())
+        QTest.mouseClick(trace, Qt.MouseButton.LeftButton, pos=trace.rect().center())
+        self.assertEqual(w.view, "Memories")
+        w.export.click()
+        dialog = w.findChild(ExportDialog)
+        self.assertIsNotNone(dialog)
+        for _ in range(100):
+            if dialog.history:
+                break
+            QTest.qWait(10)
+        self.assertTrue(dialog.save.isEnabled())
+        self.assertEqual(dialog.history.lens, "Day")
+        for button in dialog.choices.buttons():
+            button.click()
+            self.assertEqual(dialog.card.style, button.text())
+            self.assertFalse(dialog.preview.pixmap().isNull())
+        dialog.reject()
+        w.toggle_presentation()
+        self.wait_for_report(w)
+        self.assertFalse(w.export.isVisible())
+        self.assertFalse(w.export.isEnabled())
+
+    def test_animated_keepsakes_and_cancel(self):
+        if b"webp" not in QImageWriter.supportedImageFormats():
+            self.skipTest("Qt WebP writer unavailable")
+        h = self.focus_report(1737460800, [30, 0, 200], [0, 500, 0], [600, 600, 600])
+        with TemporaryDirectory() as temp, patch("postcard.FRAMES", 3):
+            target = Path(temp) / "test.webp"
+            for style in STYLES:
+                target.write_bytes(b"original")
+                card = Postcard(h, style)
+                job = animation(card, target)
+                next(job)
+                job.close()
+                self.assertEqual(target.read_bytes(), b"original")
+                self.assertEqual(list(animation(card, target)), [1, 2, 3])
+                reader = QImageReader(str(target))
+                self.assertEqual(reader.imageCount(), 3)
+                first = reader.read()
+                self.assertEqual(first.size(), QSize(720, 720))
+                self.assertEqual(reader.nextImageDelay(), 50)
+                self.assertNotEqual(first, reader.read())
+                self.assertFalse(reader.read().isNull())
 
     def test_memories_replay_and_return(self):
         w = self.album_viewer(["moment", "duet"])
@@ -1203,7 +1263,7 @@ class DesktopTests(TestCase):
         self.assertTrue(w.refresh.isActive())
 
     def test_memory_shapes_controls_and_reduced_motion(self):
-        kinds = ["duet", "first", "reunion", "anniversary", "trail", "spell", "moment"]
+        kinds = ["duet", "first", "reunion", "anniversary", "trail", "spell", "moment", "then-now", "evening", "weekend", "debut"]
         w = self.album_viewer(kinds)
         w.change_motion(True)
         panel = w.album
@@ -1308,6 +1368,47 @@ class DesktopTests(TestCase):
         self.assertFalse(p.check_status.isEnabled())
         p.discard()
         self.assertTrue(p.check_status.isEnabled())
+
+    def test_brief_switch_preference_reloads_and_persists(self):
+        w = self.settings_viewer()
+        day = w.args.date
+        key = w.days.key(day)
+        self.assertFalse(w.panel.smoothing.isChecked())
+        self.assertNotIn("--smooth-switches", w.flow_args(day, day))
+        w.panel.smoothing.click()
+        self.assertTrue(w.panel.smoothing.isChecked())
+        self.assertTrue(w.preferences.read()["smooth_switches"])
+        self.assertNotEqual(key, w.days.key(day))
+        self.assertNotIn(key, w.days.cache)
+        self.assertIn("--smooth-switches", w.reader.arguments())
+        self.wait_panel(w)
+        self.assertIn("--smooth-switches", w.flow_args(day, day))
+        w.close()
+
+        again = Window(w.args)
+        self.addCleanup(again.close)
+        again.show()
+        self.wait_for_report(again)
+        self.assertTrue(again.smooth_switches)
+        again.menu()
+        self.wait_panel(again)
+        self.assertTrue(again.panel.smoothing.isChecked())
+        again.panel.smoothing.click()
+        self.wait_panel(again)
+        self.assertFalse(again.preferences.read()["smooth_switches"])
+        self.assertNotIn("--smooth-switches", again.flow_args(day, day))
+
+    def test_smoothing_applies_to_memories_and_replay(self):
+        w = self.album_viewer(["moment"])
+        w.toggle_smoothing(True)
+        self.assertIn("memories", w.reader.arguments())
+        self.assertIn("--smooth-switches", w.reader.arguments())
+        self.wait_for_report(w)
+        w.album.play_current()
+        self.assertIn("flow", w.reader.arguments())
+        self.assertIn("--smooth-switches", w.reader.arguments())
+        self.wait_for_report(w)
+        self.assertEqual(w.view, "Replay")
 
     def test_no_zen_sites_overrides_saved_choice_for_one_session(self):
         w = self.viewer()
@@ -1430,6 +1531,32 @@ class DesktopTests(TestCase):
             self.assertIn(expected, p.update_text.text())
             self.assertTrue(p.check_release.isEnabled())
 
+    def test_candidate_version_and_stable_update(self):
+        w = self.settings_viewer()
+        p = w.panel
+        w.args.backend.write_text("#!/bin/sh\necho 'nagori 0.5.4-rc.1'\n")
+        p.select(2)
+        p.version_reader.waitForFinished(1000)
+        self.assertIn("0.5.4-rc.1", p.version.text())
+        p.release_result(SimpleNamespace(readAll=lambda: b'{"tag_name":"v0.5.4"}', deleteLater=lambda: None))
+        self.assertIn("0.5.4 is available", p.update_text.text())
+        self.assertIsNone(release_version("v0.5.4-rc.1"))
+
+    def test_quiet_memory_refresh_preserves_art_and_hover(self):
+        w = self.album_viewer(["then-now", "weekend"])
+        panel = w.album
+        panel.grab()
+        image = panel.art.image
+        self.assertIsNotNone(image)
+        panel.trace.hover = 4
+        panel.display(list(panel.stories), panel.position(), panel.reduced)
+        self.assertIs(panel.art.image, image)
+        self.assertEqual(panel.trace.hover, 4)
+        self.assertLess(panel.art.pearls[4].x(), 0)
+        self.assertGreater(panel.art.pearls[32].x(), 0)
+        panel.step(1)
+        self.assertIsNone(panel.trace.hover)
+
     def test_opening_period_respects_launch_options(self):
         w = self.settings_viewer()
         w.panel.choose_period("Month")
@@ -1522,7 +1649,7 @@ class DesktopTests(TestCase):
         self.assertEqual(w.history.apps[0].name, "App 0")
 
     def test_presentation_memories_and_locked_launch(self):
-        w = self.album_viewer(["reunion", "spell", "duet", "trail", "first", "anniversary", "moment"])
+        w = self.album_viewer(["reunion", "spell", "duet", "trail", "first", "anniversary", "moment", "then-now", "evening", "weekend", "debut"])
         w.toggle_presentation()
         self.wait_for_report(w)
         for _ in w.album.stories:

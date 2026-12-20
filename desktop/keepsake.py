@@ -19,9 +19,27 @@ from motion import FrameClock, tween
 from theme import ink, alpha, mix, glow
 
 
-def point(kind, t, v, wave):
+def point(kind, t, v, wave, balance=0):
     """Sample a strand. The same curve guides its moving light."""
     a = t * tau
+    if kind == "evening":
+        # A setting sun and its low reflection share a horizon.
+        r = 121 + 42 * v
+        return (r + 10) * cos(a), 46 + (
+            r * sin(a) if sin(a) <= 0 else (33 + 16 * v) * sin(a) + 12 * sin(8 * a + wave) * sin(a)
+        )
+    if kind == "weekend":
+        r = 98 + 41 * cos(2 * a) + 19 * v
+        return r * cos(a), r * sin(a + v * 0.7) + 33 * sin(2 * a)
+    if kind == "then-now":
+        # Days 1–28 trace the left loop. The larger share opens wider.
+        scale = 0.88 + (balance if t % 1 >= 0.5 else -balance) * 0.23
+        return -scale * (148 + 19 * v) * sin(a), (
+            scale * (82 + 22 * v) * sin(2 * a + v * 0.25) + 13 * v * sin(a)
+        )
+    if kind == "debut":
+        r = 97 + 32 * cos(5 * a + wave) + 17 * v
+        return r * cos(a + v * 0.37), r * sin(a + v * 0.37)
     if kind == "duet":
         # Two loops cross and exchange places.
         return 165 * sin(a) * (1 + 0.11 * v), 79 * sin(2 * a + 0.48 * v) + 12 * v
@@ -62,7 +80,7 @@ class Keepsake(QWidget):
         self.reduced = False
         self.clock = FrameClock(self)
         self.clock.timeout.connect(self.update)
-        self.arrival = tween(self, 740, lambda _: self.update())
+        self.arrival = tween(self, 620, lambda _: self.update())
         self.image = None
         self.origin = monotonic()
 
@@ -75,9 +93,16 @@ class Keepsake(QWidget):
         self.origin = monotonic()
         self.image = None
         if story:
-            self.seed = crc32(str(story["at"]).encode())
+            self.seed = crc32(f"{story['kind']}/{story['at']}".encode())
+            self.balance = 0
+            if story["kind"] == "then-now":
+                before = story["before"] / story["before_total"]
+                after = story["after"] / story["after_total"]
+                self.balance = (after - before) / max(0.001, before + after)
             self.wave = (self.seed % 108) * tau / 108
-            self.colors = [ink.colors[(self.seed + i) % 7] for i in (0, 2, 4)]
+            shades = {"evening": (4, 2, 0), "then-now": (1, 3, 4), "weekend": (5, 0, 2)}
+            indices = shades.get(story["kind"], [(self.seed + i) % 7 for i in (0, 2, 4)])
+            self.colors = [ink.colors[i] for i in indices]
             if not reduced:
                 self.arrival.start()
         self.sync()
@@ -125,14 +150,14 @@ class Keepsake(QWidget):
             (1, c2),
         ]:
             gradient.setColorAt(frac, QColor(color))
-        for i in range(39):
-            v = i / 19 - 1
-            path = QPainterPath(QPointF(*point(kind, 0, v, self.wave)))
-            for j in range(1, 265):
-                path.lineTo(*point(kind, j / 264, v, self.wave))
+        for i in range(33):
+            v = i / 16 - 1
+            path = QPainterPath(QPointF(*point(kind, 0, v, self.wave, self.balance)))
+            for j in range(1, 193):
+                path.lineTo(*point(kind, j / 192, v, self.wave, self.balance))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setOpacity(0.9 if i % 19 == 0 else 0.26 + 0.25 * cos(i * 0.5) ** 2)
-            p.setPen(QPen(gradient, 1.12 if i % 19 == 0 else 0.64))
+            p.setOpacity(0.9 if i % 16 == 0 else 0.26 + 0.25 * cos(i * 0.5) ** 2)
+            p.setPen(QPen(gradient, 1.12 if i % 16 == 0 else 0.64))
             p.drawPath(path)
         p.setOpacity(1)
         # One pearl per date with matching focus. Untracked days stay dark.
@@ -142,10 +167,13 @@ class Keepsake(QWidget):
             if not value:
                 continue
             v = i / max(1, len(values) - 1)
-            at = QPointF(*point(kind, 0.03 + 0.93 * v, 0.95, self.wave))
+            t = 0.03 + 0.94 * v
+            if kind == "then-now":
+                t = 0.025 + 0.45 * (i % 28) / 27 + (0.5 if i >= 28 else 0)
+            at = QPointF(*point(kind, t, 0.95, self.wave, self.balance))
             self.pearls[i] = at
             r = 1.25 + 3.2 * (value / peak) ** 0.5
-            glow(p, at, r * 4, c1, 120)
+            glow(p, at, r * 4, c2 if kind == "then-now" and i >= 28 else c1, 120)
             p.setBrush(QColor(ink.text))
             p.drawEllipse(at, r, r)
             if i == self.story["marker"]:
@@ -171,9 +199,9 @@ class Keepsake(QWidget):
             else 1
         )
         p.setOpacity(u)
-        scale *= 0.85 + 0.15 * u + 0.014 * sin(now * 1.36)
+        scale *= 0.95 + 0.05 * u + 0.009 * sin(now * 1.12)
         p.scale(scale, scale)
-        p.rotate(-14 * (1 - u) + 2.4 * sin(now * 0.51))
+        p.rotate(-5 * (1 - u) + 1.6 * sin(now * 0.45))
         p.drawPixmap(
             QRectF(-230, -188, 460, 376), self.image, QRectF(self.image.rect())
         )
@@ -185,10 +213,10 @@ class Keepsake(QWidget):
             p.setPen(QPen(QColor(ink.text), 1.5))
             p.drawEllipse(at, 11, 11)
         for i, v in enumerate((-0.78, 0, 0.78)):
-            t = (now * (0.066 + 0.009 * i) + 0.32 * i + 0.08) % 1
+            t = (now * (0.04 + 0.007 * i) + 0.32 * i + 0.08) % 1
             if i == 1 and kind != "trail":
                 t = 1 - t
-            at = QPointF(*point(kind, t, v, self.wave))
+            at = QPointF(*point(kind, t, v, self.wave, self.balance))
             opacity = min(1, t * 12, (1 - t) * 12) if kind == "trail" else 1
             p.setOpacity(u * opacity)
             glow(p, at, 25, self.colors[i], 200)
@@ -197,7 +225,7 @@ class Keepsake(QWidget):
                 trail = t - j * 0.002 * (-1 if i == 1 and kind != "trail" else 1)
                 if kind == "trail" and trail <= 0:
                     continue
-                x, y = point(kind, trail, v, self.wave)
+                x, y = point(kind, trail, v, self.wave, self.balance)
                 p.setBrush(alpha(ink.text, 185 - 10 * j))
                 r = 1.85 - j * 0.09
                 p.drawEllipse(QPointF(x, y), r, r)

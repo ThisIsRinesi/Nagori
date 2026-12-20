@@ -326,12 +326,12 @@ fn exceptions(r: &explore::DailyReport, q: &mut Quality, out: &mut Vec<Candidate
             reject(q, "exception_coverage");
             continue;
         }
-        let date = NaiveDate::parse_from_str(&d.date, "%Y-%m-%d")?;
+        let date = Date::strptime("%Y-%m-%d", &d.date)?;
         let past: Vec<_> = r.days[..21]
             .iter()
             .filter(|x| {
                 eligible(x, ActivityKind::App)
-                    && NaiveDate::parse_from_str(&x.date, "%Y-%m-%d")
+                    && Date::strptime("%Y-%m-%d", &x.date)
                         .is_ok_and(|p| p.weekday() == date.weekday())
             })
             .collect();
@@ -360,7 +360,7 @@ fn exceptions(r: &explore::DailyReport, q: &mut Quality, out: &mut Vec<Candidate
         }) else {
             continue;
         };
-        let mut c=candidate("unusual-day",vec![subject(ActivityKind::App,&top.activity.key,SubjectRole::Subject)],format!("Recorded activity stood out on {}",date.format("%a, %b %-d")),"Recorded foreground time stood well above the previous three observed days of the same weekday.".into(),b as f64,a as f64,"seconds",0.85,vec![d.date.clone()],past.iter().map(|d|d.date.clone()).collect(),json!({"weekday_baseline_seconds":values,"median_absolute_deviation_seconds":mad,"minimum_day_coverage_percent":90,"comparison_unit":"recorded foreground seconds per matched calendar day"}));
+        let mut c=candidate("unusual-day",vec![subject(ActivityKind::App,&top.activity.key,SubjectRole::Subject)],format!("Recorded activity stood out on {}",date.strftime("%a, %b %-d")),"Recorded foreground time stood well above the previous three observed days of the same weekday.".into(),b as f64,a as f64,"seconds",0.85,vec![d.date.clone()],past.iter().map(|d|d.date.clone()).collect(),json!({"weekday_baseline_seconds":values,"median_absolute_deviation_seconds":mad,"minimum_day_coverage_percent":90,"comparison_unit":"recorded foreground seconds per matched calendar day"}));
         c.instance = Some(d.date.clone());
         out.push(c);
     }
@@ -457,13 +457,11 @@ fn relationships_and_routines(
         {
             continue;
         }
-        let local = Local
-            .timestamp_opt(b.start, 0)
-            .single()
-            .ok_or_else(|| anyhow::anyhow!("invalid clock time"))?;
+        let local =
+            crate::clock::local_at(b.start).ok_or_else(|| anyhow::anyhow!("invalid clock time"))?;
         first
             .entry((b.app.clone(), b.date.to_string()))
-            .or_insert(i64::from(local.hour() * 60 + local.minute()));
+            .or_insert(i64::from(local.hour()) * 60 + i64::from(local.minute()));
     }
     let apps: BTreeSet<_> = first.keys().map(|(a, _)| a.clone()).collect();
     for app in apps {
@@ -493,10 +491,10 @@ fn relationships_and_routines(
             let group = |v: &Vec<&(usize, String, i64)>| {
                 v.iter()
                     .filter(|(_, d, _)| {
-                        NaiveDate::parse_from_str(d, "%Y-%m-%d")
+                        Date::strptime("%Y-%m-%d", d)
                             .unwrap()
                             .weekday()
-                            .num_days_from_monday()
+                            .to_monday_zero_offset()
                             == weekday
                     })
                     .map(|(_, _, m)| *m)
@@ -548,8 +546,8 @@ fn relationships_and_routines(
                 }
                 for (mut a, b) in activity::subtract_windows(&[(a, b)], &context.pauses.windows) {
                     while a < b {
-                        let date = Local.timestamp_opt(a, 0).single().unwrap().date_naive();
-                        let stop = b.min(activity::midnight(date + Duration::days(1))?);
+                        let date = crate::clock::local_at(a).unwrap().date();
+                        let stop = b.min(activity::midnight(date + jiff::Span::new().days(1))?);
                         if eligible_dates.contains(&date.to_string()) {
                             let mut unique_playback = BTreeSet::new();
                             for audio in &s.audio {

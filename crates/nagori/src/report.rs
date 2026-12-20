@@ -10,7 +10,7 @@ use crate::{
     storage::{AppTotals, AppWorkspaceTotals, DayTotals, FocusHeatCell, Storage},
 };
 use anyhow::{Context, Result};
-use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
+use jiff::civil::Date;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -295,7 +295,7 @@ fn widget_summary_for_period_in_snapshot(
         generated_at: clock::unix_now(),
         query_start_ts: period.start_ts,
         query_end_ts: period.query_end_ts,
-        today_key: clock::local_now().format("%Y-%m-%d").to_string(),
+        today_key: clock::local_now().strftime("%Y-%m-%d").to_string(),
         lens,
         lens_label: lens.label(),
         period: period.meta,
@@ -323,11 +323,9 @@ fn usage_report_in_snapshot(
     trailing_days_override: Option<u32>,
 ) -> Result<UsageReport> {
     let period = period_for_storage(storage, lens, offset)?;
-    let baseline_end = Local
-        .timestamp_opt(period.query_end_ts, 0)
-        .single()
+    let baseline_end = crate::clock::local_at(period.query_end_ts)
         .context("invalid report cutoff")?
-        .date_naive();
+        .date();
     let context = crate::activity::AnalysisContext::load(
         storage,
         config,
@@ -345,7 +343,7 @@ fn usage_report_in_snapshot(
     let total_observed_seconds = context
         .observation
         .covered(period.start_ts, period.query_end_ts);
-    let today_key = clock::local_now().format("%Y-%m-%d").to_string();
+    let today_key = clock::local_now().strftime("%Y-%m-%d").to_string();
     let selected_day_key = selected_day_key(lens, &period, &daily, &today_key);
     let apps = app_breakdown_with_config(&rows, 6, config);
     let rollups = storage.focused_rollups_from_metadata(
@@ -683,13 +681,11 @@ fn activity_detail_in_snapshot(
 ) -> Result<crate::activity::ActivityAnalytics> {
     let period = period_for_storage(storage, lens, offset)?;
     let baseline_end = if offset == 0 {
-        clock::local_now().date_naive()
+        clock::local_now().date()
     } else {
-        Local
-            .timestamp_opt(period.query_end_ts, 0)
-            .single()
+        crate::clock::local_at(period.query_end_ts)
             .context("invalid period end")?
-            .date_naive()
+            .date()
     };
     crate::activity::analyze(
         storage,
@@ -716,7 +712,7 @@ pub(crate) fn period_for_storage(
 
 pub(crate) struct PeriodBounds {
     pub(crate) meta: Period,
-    start_date: Option<NaiveDate>,
+    start_date: Option<Date>,
     day_count: usize,
     pub(crate) start_ts: i64,
     pub(crate) query_end_ts: i64,
@@ -724,7 +720,7 @@ pub(crate) struct PeriodBounds {
 
 fn period_for_lens(lens: Lens, offset: i32) -> Result<PeriodBounds> {
     let now = clock::local_now();
-    let today = now.date_naive();
+    let today = now.date();
     let offset = offset.min(0);
 
     if lens == Lens::Life {
@@ -738,56 +734,64 @@ fn period_for_lens(lens: Lens, offset: i32) -> Result<PeriodBounds> {
             start_date: None,
             day_count: 90,
             start_ts: 0,
-            query_end_ts: now.timestamp(),
+            query_end_ts: now.timestamp().as_second(),
         });
     }
 
     let (start_date, end_date, label) = match lens {
         Lens::Day => {
-            let start = today + Duration::days(offset as i64);
+            let start = today.checked_add(jiff::Span::new().try_days(offset)?)?;
             let label = if offset == 0 {
                 "Today".to_string()
             } else if offset == -1 {
                 "Yesterday".to_string()
             } else {
-                start.format("%b %-d, %Y").to_string()
+                start.strftime("%b %-d, %Y").to_string()
             };
-            (start, start + Duration::days(1), label)
+            (start, start + jiff::Span::new().days(1), label)
         }
         Lens::Week => {
             if offset == 0 {
-                let start = today - Duration::days(6);
-                (start, today + Duration::days(1), "Last 7 days".to_string())
-            } else {
-                let days_from_monday = today.weekday().num_days_from_monday() as i64;
-                let current_start = today - Duration::days(days_from_monday);
-                let start = current_start + Duration::weeks(offset as i64);
+                let start = today - jiff::Span::new().days(6);
                 (
                     start,
-                    start + Duration::days(7),
-                    format!("Week of {}", start.format("%b %-d, %Y")),
+                    today + jiff::Span::new().days(1),
+                    "Last 7 days".to_string(),
+                )
+            } else {
+                let days_from_monday = today.weekday().to_monday_zero_offset() as i64;
+                let current_start = today - jiff::Span::new().days(days_from_monday);
+                let start = current_start.checked_add(jiff::Span::new().try_weeks(offset)?)?;
+                (
+                    start,
+                    start + jiff::Span::new().days(7),
+                    format!("Week of {}", start.strftime("%b %-d, %Y")),
                 )
             }
         }
         Lens::Month => {
             if offset == 0 {
-                let start = today - Duration::days(29);
-                (start, today + Duration::days(1), "Last 30 days".to_string())
+                let start = today - jiff::Span::new().days(29);
+                (
+                    start,
+                    today + jiff::Span::new().days(1),
+                    "Last 30 days".to_string(),
+                )
             } else {
-                let current_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1)
+                let current_start = Date::new(today.year(), today.month(), 1)
                     .context("failed to compute month start")?;
                 let start = add_months(current_start, offset)?;
                 (
                     start,
                     add_months(start, 1)?,
-                    start.format("%B %Y").to_string(),
+                    start.strftime("%B %Y").to_string(),
                 )
             }
         }
         Lens::Year => {
-            let year = today.year() + offset;
-            let start = NaiveDate::from_ymd_opt(year, 1, 1).context("invalid year start")?;
-            let end = NaiveDate::from_ymd_opt(year + 1, 1, 1).context("invalid year end")?;
+            let year = i16::try_from(i32::from(today.year()) + offset)?;
+            let start = Date::new(year, 1, 1).context("invalid year start")?;
+            let end = Date::new(year + 1, 1, 1).context("invalid year end")?;
             (start, end, year.to_string())
         }
         Lens::Life => unreachable!("handled above"),
@@ -796,26 +800,28 @@ fn period_for_lens(lens: Lens, offset: i32) -> Result<PeriodBounds> {
     let period_start = local_midnight(start_date)?;
     let period_end = local_midnight(end_date)?;
     let query_end_ts = if offset == 0 {
-        now.timestamp().min(period_end.timestamp())
+        now.timestamp()
+            .as_second()
+            .min(period_end.timestamp().as_second())
     } else {
-        period_end.timestamp()
+        period_end.timestamp().as_second()
     };
-    let day_count = (end_date - start_date).num_days().max(1) as usize;
+    let day_count = (end_date - start_date).get_days().max(1) as usize;
 
     Ok(PeriodBounds {
         meta: Period {
             label,
-            start_date: Some(start_date.format("%Y-%m-%d").to_string()),
+            start_date: Some(start_date.strftime("%Y-%m-%d").to_string()),
             end_date: Some(
-                (end_date - Duration::days(1))
-                    .format("%Y-%m-%d")
+                (end_date - jiff::Span::new().days(1))
+                    .strftime("%Y-%m-%d")
                     .to_string(),
             ),
             offset,
         },
         start_date: Some(start_date),
         day_count,
-        start_ts: period_start.timestamp(),
+        start_ts: period_start.timestamp().as_second(),
         query_end_ts,
     })
 }
@@ -830,17 +836,13 @@ fn daily_for_period(
         if let Some(days) = trailing_days_override {
             return storage.daily_totals(days);
         }
-        let start = Local
-            .timestamp_opt(period.start_ts, 0)
-            .single()
+        let start = crate::clock::local_at(period.start_ts)
             .context("invalid recording start")?
-            .date_naive();
-        let end = Local
-            .timestamp_opt(period.query_end_ts, 0)
-            .single()
+            .date();
+        let end = crate::clock::local_at(period.query_end_ts)
             .context("invalid recording end")?
-            .date_naive();
-        let days = (end - start).num_days().max(0) as usize + 1;
+            .date();
+        let days = (end - start).get_days().max(0) as usize + 1;
         return storage.daily_totals_for_local_dates(start, days, period.query_end_ts);
     }
 
@@ -856,7 +858,8 @@ fn daily_for_period(
         }
 
         let days = days.max(1) as usize;
-        let start_date = start_date - Duration::days(days.saturating_sub(1) as i64);
+        let start_date =
+            start_date.checked_sub(jiff::Span::new().try_days(days.saturating_sub(1) as i64)?)?;
         return storage.daily_totals_for_local_dates(start_date, days, period.query_end_ts);
     }
 
@@ -1005,35 +1008,16 @@ fn browser_activity_for_period(
     Ok(browser::browser_activity(&titles, &mut history, 8))
 }
 
-fn local_midnight(date: NaiveDate) -> Result<chrono::DateTime<Local>> {
-    let naive = date.and_hms_opt(0, 0, 0).context("invalid date")?;
-    match Local.from_local_datetime(&naive) {
-        chrono::LocalResult::Single(time) => Ok(time),
-        chrono::LocalResult::Ambiguous(earliest, _) => Ok(earliest),
-        chrono::LocalResult::None => {
-            let mut candidate = naive;
-            for _ in 0..180 {
-                candidate += Duration::minutes(1);
-                match Local.from_local_datetime(&candidate) {
-                    chrono::LocalResult::Single(time) => return Ok(time),
-                    chrono::LocalResult::Ambiguous(earliest, _) => return Ok(earliest),
-                    chrono::LocalResult::None => {}
-                }
-            }
-            anyhow::bail!("failed to compute local midnight")
-        }
-    }
-}
+use crate::clock::day_start as local_midnight;
 
-fn add_months(date: NaiveDate, months: i32) -> Result<NaiveDate> {
-    let month_index = date.year() * 12 + date.month0() as i32 + months;
-    let year = month_index.div_euclid(12);
-    let month0 = month_index.rem_euclid(12);
-    NaiveDate::from_ymd_opt(year, month0 as u32 + 1, 1).context("failed to compute month offset")
+fn add_months(date: Date, months: i32) -> Result<Date> {
+    Ok(date
+        .first_of_month()
+        .checked_add(jiff::Span::new().try_months(months)?)?)
 }
 
 fn elapsed_day_count(
-    start_date: NaiveDate,
+    start_date: Date,
     start_ts: i64,
     query_end_ts: i64,
     max_days: usize,
@@ -1042,12 +1026,10 @@ fn elapsed_day_count(
         return Ok(1);
     }
     let end_ts = query_end_ts.saturating_sub(1).max(start_ts);
-    let end_date = Local
-        .timestamp_opt(end_ts, 0)
-        .single()
+    let end_date = crate::clock::local_at(end_ts)
         .context("failed to compute elapsed report day")?
-        .date_naive();
-    let days = (end_date - start_date).num_days().max(0) as usize + 1;
+        .date();
+    let days = (end_date - start_date).get_days().max(0) as usize + 1;
     Ok(days.clamp(1, max_days.max(1)))
 }
 
@@ -1121,11 +1103,15 @@ mod tests {
 
     #[test]
     fn current_week_and_month_are_rolling_windows() {
-        let today = clock::local_now().date_naive();
+        let today = clock::local_now().date();
         let week = period_for_lens(Lens::Week, 0).unwrap();
         let month = period_for_lens(Lens::Month, 0).unwrap();
-        let expected_week_start = (today - Duration::days(6)).format("%Y-%m-%d").to_string();
-        let expected_month_start = (today - Duration::days(29)).format("%Y-%m-%d").to_string();
+        let expected_week_start = (today - jiff::Span::new().days(6))
+            .strftime("%Y-%m-%d")
+            .to_string();
+        let expected_month_start = (today - jiff::Span::new().days(29))
+            .strftime("%Y-%m-%d")
+            .to_string();
 
         assert_eq!(week.meta.label, "Last 7 days");
         assert_eq!(
@@ -1143,7 +1129,7 @@ mod tests {
 
     #[test]
     fn navigation_preserves_rolling_and_calendar_periods() {
-        let today = clock::local_now().date_naive();
+        let today = clock::local_now().date();
         for lens in [Lens::Day, Lens::Week, Lens::Month, Lens::Year, Lens::Life] {
             for offset in [0, -1, -2] {
                 let period = period_for_lens(lens, offset).unwrap();
@@ -1154,26 +1140,24 @@ mod tests {
                 }
                 assert_eq!(period.meta.offset, offset);
                 let start =
-                    NaiveDate::parse_from_str(period.meta.start_date.as_ref().unwrap(), "%Y-%m-%d")
-                        .unwrap();
+                    Date::strptime("%Y-%m-%d", period.meta.start_date.as_ref().unwrap()).unwrap();
                 let end =
-                    NaiveDate::parse_from_str(period.meta.end_date.as_ref().unwrap(), "%Y-%m-%d")
-                        .unwrap();
+                    Date::strptime("%Y-%m-%d", period.meta.end_date.as_ref().unwrap()).unwrap();
                 assert!(start <= end);
                 match lens {
                     Lens::Week if offset == 0 => {
-                        assert_eq!(start, today - Duration::days(6));
+                        assert_eq!(start, today - jiff::Span::new().days(6));
                         assert_eq!(end, today);
                         assert_eq!(period.meta.label, "Last 7 days");
                     }
                     Lens::Month if offset == 0 => {
-                        assert_eq!(start, today - Duration::days(29));
+                        assert_eq!(start, today - jiff::Span::new().days(29));
                         assert_eq!(end, today);
                         assert_eq!(period.meta.label, "Last 30 days");
                     }
                     Lens::Week => {
-                        assert_eq!(start.weekday(), chrono::Weekday::Mon);
-                        assert_eq!(end - start, Duration::days(6));
+                        assert_eq!(start.weekday(), jiff::civil::Weekday::Monday);
+                        assert_eq!((end - start).get_days(), 6);
                     }
                     Lens::Month => assert_eq!(start.day(), 1),
                     Lens::Year => assert_eq!((start.month(), start.day()), (1, 1)),
@@ -1234,11 +1218,11 @@ mod tests {
         for offset in [0, -1] {
             let period = period_for_lens(Lens::Month, offset)?;
             let first_date =
-                NaiveDate::parse_from_str(period.meta.start_date.as_deref().unwrap(), "%Y-%m-%d")?;
-            let dates = [first_date, first_date + Duration::days(9)];
+                Date::strptime("%Y-%m-%d", period.meta.start_date.as_deref().unwrap())?;
+            let dates = [first_date, first_date + jiff::Span::new().days(9)];
             let run = storage.start_daemon_run(period.start_ts)?;
             for (index, date) in dates.iter().enumerate() {
-                let start = local_midnight(*date)?.timestamp() + 3600;
+                let start = local_midnight(*date)?.timestamp().as_second() + 3600;
                 let id = storage.start_interval(
                     crate::storage::IntervalKind::Focused,
                     if index == 0 { "editor" } else { "browser" },
@@ -1283,10 +1267,10 @@ mod tests {
         let db = dir.path().join("nagori.db");
         let config = Config::default();
         let mut storage = Storage::open(Some(&db), &config)?;
-        let selected_date = Local::now().date_naive() - Duration::days(1);
-        let previous_date = selected_date - Duration::days(1);
-        let previous_start = local_midnight(previous_date)?.timestamp() + 60 * 60;
-        let selected_start = local_midnight(selected_date)?.timestamp() + 60 * 60;
+        let selected_date = jiff::ZonedDateTime::now().date() - jiff::Span::new().days(1);
+        let previous_date = selected_date - jiff::Span::new().days(1);
+        let previous_start = local_midnight(previous_date)?.timestamp().as_second() + 60 * 60;
+        let selected_start = local_midnight(selected_date)?.timestamp().as_second() + 60 * 60;
 
         let previous = storage.start_interval(
             crate::storage::IntervalKind::Focused,
@@ -1306,10 +1290,13 @@ mod tests {
         )?;
         storage.close_interval(selected, selected_start + 40 * 60)?;
 
-        let run = storage.start_daemon_run(local_midnight(previous_date)?.timestamp())?;
+        let run =
+            storage.start_daemon_run(local_midnight(previous_date)?.timestamp().as_second())?;
         storage.finish_daemon_run(
             run.run_id,
-            local_midnight(selected_date + Duration::days(1))?.timestamp(),
+            local_midnight(selected_date + jiff::Span::new().days(1))?
+                .timestamp()
+                .as_second(),
         )?;
         let mut steam = SteamResolver::default();
         let report = usage_report_for_period_with_days(
@@ -1321,8 +1308,8 @@ mod tests {
             Some(2),
         )?;
 
-        let selected_key = selected_date.format("%Y-%m-%d").to_string();
-        let previous_key = previous_date.format("%Y-%m-%d").to_string();
+        let selected_key = selected_date.strftime("%Y-%m-%d").to_string();
+        let previous_key = previous_date.strftime("%Y-%m-%d").to_string();
 
         assert_eq!(
             report.period.start_date.as_deref(),

@@ -24,7 +24,7 @@ fn read(p: &Path) -> Option<Request> {
     let r: Request = serde_json::from_reader(fs::File::open(p).ok()?).ok()?;
     if r.contract != CONTRACT
         || !matches!(r.lens.as_str(), "day" | "week" | "month" | "year" | "life")
-        || !(0..=86400).contains(&(chrono::Utc::now().timestamp() - r.created_at))
+        || !(0..=86400).contains(&(jiff::Timestamp::now().as_second() - r.created_at))
     {
         return None;
     }
@@ -90,7 +90,7 @@ pub fn enqueue(
         revision: revision.clone(),
         kind,
         lens: lens.into(),
-        created_at: chrono::Utc::now().timestamp(),
+        created_at: jiff::Timestamp::now().as_second(),
     };
     atomic(&path(store, "request"), &serde_json::to_vec(&r)?)?;
     Ok(r)

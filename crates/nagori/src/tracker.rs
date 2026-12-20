@@ -2133,8 +2133,7 @@ mod tests {
             .windows
             .insert("0x2".into(), window("0x2", "code"));
         let midnight =
-            crate::activity::midnight(chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap())
-                .unwrap();
+            crate::activity::midnight(jiff::civil::Date::new(2026, 1, 2).unwrap()).unwrap();
         tracker
             .set_active_window_at(Some("0x2"), midnight - 5)
             .unwrap();

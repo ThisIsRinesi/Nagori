@@ -8,7 +8,7 @@ use crate::{
     routines::{self, Calendar},
 };
 use anyhow::Result;
-use chrono::{Duration, Local, TimeZone};
+
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -132,14 +132,14 @@ pub(crate) fn analyze(
         outlook: vec![],
         current: None,
     };
-    let today = Local.timestamp_opt(now, 0).single().unwrap().date_naive();
+    let today = crate::clock::local_at(now).unwrap().date();
     let cutoff = midnight(today)?;
     let fresh = context.observation.covered(now - 120, now) >= 90
         && context.pauses.covered(now - 120, now) == 0;
     if !fresh {
         return Ok(result);
     }
-    let from = midnight(today - Duration::days(56))?;
+    let from = midnight(today - jiff::Span::new().days(56))?;
     for (key, mut group) in grouped(context, config, now) {
         group.intervals.sort_by_key(|i| i.start);
         let all_visits = visits(
@@ -283,7 +283,7 @@ mod tests {
     }
     #[test]
     fn current_interpretation_is_tentative_and_suppressed_after_tracking_loss() {
-        let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 21).unwrap();
+        let date = jiff::civil::Date::new(2026, 9, 21).unwrap();
         let start = midnight(date).unwrap();
         let now = start + 10 * 3600;
         let mut data = context(start - 56 * 86400, now);
@@ -307,12 +307,12 @@ mod tests {
     }
     #[test]
     fn same_activity_can_recur_across_apps_without_using_todays_data_to_train() {
-        let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 21).unwrap();
+        let date = jiff::civil::Date::new(2026, 9, 21).unwrap();
         let today = midnight(date).unwrap();
         let now = today + 9 * 3600;
-        let mut data = context(midnight(date - Duration::days(56)).unwrap(), now);
+        let mut data = context(midnight(date - jiff::Span::new().days(56)).unwrap(), now);
         for day in 1..=28 {
-            let at = midnight(date - Duration::days(day)).unwrap() + 20 * 3600;
+            let at = midnight(date - jiff::Span::new().days(day)).unwrap() + 20 * 3600;
             data.focus.push(TimelineInterval {
                 kind: IntervalKind::Focused,
                 app_class: if day % 2 == 0 { "code" } else { "zed" }.into(),

@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 from preferences import MOSAIC_STYLES, Preferences
 from settings_panel import SettingsPanel
 from reports import Days
+from postcard import ExportDialog
 from calendar_view import Month, DateButton
 from history import (
     AppColors,
@@ -163,6 +164,13 @@ def symbol(name):
             p.drawEllipse(QPointF(12, 12), 9, 9)
             p.drawLine(12, 6, 12, 12)
             p.drawLine(12, 12, 16, 14)
+        elif name == "Save a keepsake":
+            p.drawLine(12, 3, 12, 15)
+            p.drawLine(7, 10, 12, 15)
+            p.drawLine(17, 10, 12, 15)
+            p.drawLine(4, 15, 4, 20)
+            p.drawLine(4, 20, 20, 20)
+            p.drawLine(20, 20, 20, 15)
         elif name == "Settings":
             for y, x in ((6, 9), (12, 16), (18, 7)):
                 p.drawLine(QPointF(3, y), QPointF(x - 2, y))
@@ -226,6 +234,7 @@ class Window(QWidget):
         self.preferences = getattr(args, "preferences", None)
         saved = self.preferences.read() if self.preferences else {}
         self.save_failed = False
+        self.smooth_switches = saved.get("smooth_switches", False)
         self.group_zen = getattr(args, "no_zen_sites", False)
         self.zen_sites = not self.group_zen and (
             args.zen_sites or saved.get("zen_sites", False)
@@ -301,6 +310,9 @@ class Window(QWidget):
         self.timeline_button = action("Timeline", self.toggle_timeline, True)
         self.timeline_button.setCheckable(True)
         tools.addWidget(self.timeline_button)
+        self.export = action("Save a keepsake", self.export_keepsake, True)
+        self.export.setToolTip("Save a keepsake    Ctrl+E")
+        tools.addWidget(self.export)
         tools.addWidget(self.options)
         self.header.addLayout(tools, 1)
         self.scroll = QScrollArea()
@@ -434,6 +446,7 @@ class Window(QWidget):
             ("F5", self.reload),
             ("Ctrl+Shift+P", self.toggle_presentation),
             ("Ctrl+G", self.browse_dates),
+            ("Ctrl+E", self.export_keepsake),
             ("Alt+Up", self.back),
             ("Z", lambda: self.toggle_zen(not self.zen_sites)),
             ("Left", lambda: self.step(-1)),
@@ -749,7 +762,7 @@ class Window(QWidget):
         self.setStyleSheet(stylesheet())
         self.setWindowIcon(symbol("logo"))
         self.mark.setPixmap(symbol("logo").pixmap(32, 32))
-        for b in (self.prev, self.next, self.options, self.timeline_button, *self.buttons.buttons(), *self.mosaic_buttons.values()):
+        for b in (self.prev, self.next, self.options, self.timeline_button, self.export, *self.buttons.buttons(), *self.mosaic_buttons.values()):
             b.setIcon(symbol(b.accessibleName()))
         self.panel.restyle()
         if self.album.stories:
@@ -784,6 +797,13 @@ class Window(QWidget):
         for story in report.get("stories", []):
             story["names"] = [alias(name) for name in story["names"]]
             story["presentation"] = True
+
+    def toggle_smoothing(self, enabled):
+        if enabled == self.smooth_switches:
+            return
+        self.remember("smooth_switches", enabled)
+        self.smooth_switches = enabled
+        self.visibility_changed()
 
     def toggle_zen(self, enabled):
         if self.presentation or self.group_zen or enabled == self.zen_sites:
@@ -878,7 +898,14 @@ class Window(QWidget):
         self.update_footer()
         self.period_change.fade(210)
 
+    def export_keepsake(self):
+        if self.export.isEnabled() and not self.presentation and not self.panel.isVisible():
+            ExportDialog(self).open()
+
     def update_footer(self):
+        ready = self.album.stories if self.view == "Memories" else self.history and self.history.total
+        self.export.setVisible(not self.presentation)
+        self.export.setEnabled(bool(ready) and not self.presentation)
         available = self.view != "Memories" and not self.presentation
         self.timeline_button.setVisible(available)
         self.timeline_button.setEnabled(available and bool(self.history and self.history.total))
@@ -947,7 +974,8 @@ class Window(QWidget):
                     - 2 * pad
                     - 90
                     - (34 if not self.timeline_button.isHidden() else 0)
-                    - self.lenses.sizeHint().width()
+                    - (0 if self.presentation else 34)
+                    - (0 if self.lenses.isHidden() else self.lenses.sizeHint().width())
                     - (26 if w < 405 else 66),
                 ),
             )
@@ -986,7 +1014,8 @@ class Window(QWidget):
         if self.width() < 540:
             text = compact_label(start, end, self.width() < 370)
         if self.view == "Memories":
-            text = "Through " + text
+            if self.date_text.fontMetrics().horizontalAdvance("Through " + text) <= self.date_text.width():
+                text = "Through " + text
             self.date_text.setToolTip(
                 "Memories from the year ending "
                 + date_label(end, end)
@@ -1058,6 +1087,14 @@ class Window(QWidget):
                 datetime.fromtimestamp(self.history.bins[index]["start"]).date()
             )
 
+    def report_options(self):
+        flags = []
+        if self.zen_sites:
+            flags.append("--zen-sites")
+        if self.smooth_switches:
+            flags.append("--smooth-switches")
+        return flags
+
     def flow_args(self, first, last):
         return [
             "--config",
@@ -1069,7 +1106,7 @@ class Window(QWidget):
             first.isoformat(),
             "--through",
             last.isoformat(),
-            *(["--zen-sites"] if self.zen_sites else []),
+            *self.report_options(),
         ]
 
     def cancel(self):
@@ -1169,9 +1206,8 @@ class Window(QWidget):
                 "memories",
                 "--through",
                 last.isoformat(),
+                *self.report_options(),
             ]
-            if self.zen_sites:
-                arguments.append("--zen-sites")
         self.reader.start(str(self.args.backend), arguments)
 
     def fail(self, message):
@@ -1246,6 +1282,7 @@ class Window(QWidget):
                         else "No recorded visits in this year. Choose another date to explore."
                     )
                     self.notice.show()
+                self.update_footer()
                 self.retry_delay = 0
                 self.period_change.fade(320, self.travel)
                 return

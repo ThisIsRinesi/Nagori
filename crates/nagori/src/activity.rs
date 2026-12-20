@@ -13,7 +13,7 @@ use crate::{
     },
 };
 use anyhow::Result;
-use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Timelike};
+use jiff::civil::Date;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -84,15 +84,8 @@ pub(crate) struct Slice {
     pub end: i64,
 }
 
-pub fn midnight(date: NaiveDate) -> Result<i64> {
-    let mut naive = date.and_hms_opt(0, 0, 0).unwrap();
-    for _ in 0..180 {
-        if let Some(time) = Local.from_local_datetime(&naive).earliest() {
-            return Ok(time.timestamp());
-        }
-        naive += Duration::minutes(1);
-    }
-    anyhow::bail!("No local midnight for {date}")
+pub fn midnight(date: Date) -> Result<i64> {
+    Ok(crate::clock::day_start(date)?.timestamp().as_second())
 }
 
 /// Union intervals with cumulative lengths: overlap queries are O(log N).
@@ -154,14 +147,15 @@ pub(crate) fn subtract_windows(spans: &[(i64, i64)], gaps: &[(i64, i64)]) -> Vec
 fn slots(start: i64, end: i64, mut consume: impl FnMut(String, u32, u32, i64)) {
     let mut cursor = start;
     while cursor < end {
-        let Some(local) = Local.timestamp_opt(cursor, 0).single() else {
+        let Some(local) = crate::clock::local_at(cursor) else {
             break;
         };
-        let next = (cursor + 3600 - i64::from(local.minute() * 60 + local.second())).min(end);
+        let next =
+            (cursor + 3600 - (i64::from(local.minute()) * 60 + i64::from(local.second()))).min(end);
         consume(
-            local.format("%Y-%m-%d").to_string(),
-            local.weekday().num_days_from_monday(),
-            local.hour(),
+            local.strftime("%Y-%m-%d").to_string(),
+            local.weekday().to_monday_zero_offset() as u32,
+            local.hour() as u32,
             next - cursor,
         );
         cursor = next;
@@ -185,10 +179,10 @@ impl AnalysisContext {
         steam: &mut SteamResolver,
         start: i64,
         end: i64,
-        baseline_end: NaiveDate,
+        baseline_end: Date,
     ) -> Result<Self> {
         let scan_start = start
-            .min(midnight(baseline_end - Duration::weeks(8))?)
+            .min(midnight(baseline_end - jiff::Span::new().weeks(8))?)
             .saturating_sub(300);
         Self::load_bounded(storage, config, steam, scan_start, end)
     }
@@ -279,7 +273,7 @@ pub fn analyze(
     steam: &mut SteamResolver,
     start: i64,
     end: i64,
-    baseline_end: NaiveDate,
+    baseline_end: Date,
     selector: Option<(&str, &str)>,
 ) -> Result<ActivityAnalytics> {
     let context = AnalysisContext::load(storage, config, steam, start, end, baseline_end)?;
@@ -291,11 +285,11 @@ pub(crate) fn analyze_context(
     config: &Config,
     start: i64,
     end: i64,
-    baseline_end: NaiveDate,
+    baseline_end: Date,
     selector: Option<(&str, &str)>,
     charts: bool,
 ) -> Result<ActivityAnalytics> {
-    let baseline_start = baseline_end - Duration::weeks(8);
+    let baseline_start = baseline_end - jiff::Span::new().weeks(8);
     let mut grouped = BTreeMap::<(&str, String), Vec<Slice>>::new();
     for i in &context.focus {
         if selector.is_none_or(|(kind, key)| kind == "app" && key == i.app_class) {
@@ -378,7 +372,7 @@ pub(crate) fn analyze_context(
             Vec::new()
         },
         baseline_start: baseline_start.to_string(),
-        baseline_end: (baseline_end - Duration::days(1)).to_string(),
+        baseline_end: (baseline_end - jiff::Span::new().days(1)).to_string(),
         browser_domains_enabled: config.privacy.browser_domains,
         unattributed_browser_seconds: (browser_seconds - attributed).max(0),
         ..Default::default()
@@ -389,10 +383,10 @@ pub(crate) fn analyze_context(
         &context.domain_observation,
     )?;
     for n in 0..56 {
-        let date = baseline_start + Duration::days(n);
+        let date = baseline_start + jiff::Span::new().days(n);
         if context
             .observation
-            .eligible(midnight(date)?, midnight(date + Duration::days(1))?)
+            .eligible(midnight(date)?, midnight(date + jiff::Span::new().days(1))?)
         {
             output.eligible_days += 1;
         }
@@ -447,7 +441,7 @@ pub(crate) fn analyze_context(
         output.insights.extend(crate::routines::detect(
             &grid, kind, &key, &label, &intervals, &visits,
         ));
-        if baseline_end == crate::clock::local_now().date_naive() {
+        if baseline_end == crate::clock::local_now().date() {
             let cutoff = midnight(baseline_end)?;
             let prediction_visits = visits
                 .iter()
@@ -471,7 +465,7 @@ pub(crate) fn analyze_context(
             output.predictions.extend(predictions);
         }
     }
-    if baseline_end == crate::clock::local_now().date_naive() {
+    if baseline_end == crate::clock::local_now().date() {
         let interpreted = crate::interpretation::analyze(context, config, &grid, end)?;
         output.predictions.extend(interpreted.predictions);
         output.today_outlook.extend(interpreted.outlook);
@@ -585,22 +579,18 @@ pub(crate) fn analyze_context(
         output.insights = first;
     }
     if charts && end > start {
-        let first = Local.timestamp_opt(start, 0).single().unwrap().date_naive();
-        let last = Local
-            .timestamp_opt(end - 1, 0)
-            .single()
-            .unwrap()
-            .date_naive();
-        for n in 0..=(last - first).num_days() {
-            let date = first + Duration::days(n);
+        let first = crate::clock::local_at(start).unwrap().date();
+        let last = crate::clock::local_at(end - 1).unwrap().date();
+        for n in 0..=(last - first).get_days() {
+            let date = first + jiff::Span::new().days(n);
             let key = date.to_string();
             output.daily.push(ActivityDay {
                 date: key.clone(),
-                label: date.format("%b %-d").to_string(),
+                label: date.strftime("%b %-d").to_string(),
                 focused_seconds: *daily.get(&key).unwrap_or(&0),
                 observed_seconds: context.observation.covered(
                     midnight(date)?.max(start),
-                    midnight(date + Duration::days(1))?.min(end),
+                    midnight(date + jiff::Span::new().days(1))?.min(end),
                 ),
             });
         }
@@ -804,7 +794,7 @@ fn visit_durations(
 }
 
 pub fn same_time_comparison(storage: &Storage, now: i64) -> Result<Option<Insight>> {
-    let today = Local.timestamp_opt(now, 0).single().unwrap().date_naive();
+    let today = crate::clock::local_at(now).unwrap().date();
     let context = AnalysisContext::load(
         storage,
         &Config::default(),
@@ -819,8 +809,8 @@ pub(crate) fn same_time_from_context(
     context: &AnalysisContext,
     now: i64,
 ) -> Result<Option<Insight>> {
-    let local = Local.timestamp_opt(now, 0).single().unwrap();
-    let today = local.date_naive();
+    let local = crate::clock::local_at(now).unwrap();
+    let today = local.date();
     let start = midnight(today)?;
     let windows = &context.observation;
     if !windows.eligible(start, now) {
@@ -836,15 +826,12 @@ pub(crate) fn same_time_from_context(
     let mut samples = Vec::new();
     let mut dates = Vec::new();
     for week in 1..=8 {
-        let date = today - Duration::weeks(week);
+        let date = today - jiff::Span::new().weeks(week);
         let a = midnight(date)?;
-        let Some(cutoff) = Local
-            .from_local_datetime(&date.and_time(local.time()))
-            .earliest()
-        else {
+        let Some(cutoff) = crate::clock::at_local(date.to_datetime(local.time())) else {
             continue;
         };
-        let b = cutoff.timestamp();
+        let b = cutoff.timestamp().as_second();
         if windows.eligible(a, b) {
             samples.push(focus.covered(a, b));
             dates.push(date.to_string());
@@ -873,9 +860,9 @@ pub(crate) fn same_time_from_context(
         },
         explanation: format!(
             "Compared with a typical {} at this time, using {} past {}s with enough tracking. Days when you didn't use any apps count too.",
-            local.format("%A"),
+            local.strftime("%A"),
             samples.len(),
-            local.format("%A")
+            local.strftime("%A")
         ),
         confidence: if samples.len() >= 6 {
             InsightConfidence::High
@@ -915,7 +902,7 @@ mod tests {
     #[test]
     fn chart_composition_replaces_browser_time_and_reconciles_calendar_buckets() {
         let (_dir, mut storage) = fixture();
-        let date = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+        let date = Date::new(2026, 9, 1).unwrap();
         let a = midnight(date).unwrap();
         let run = storage.start_daemon_run(a - 60).unwrap();
         focus(&storage, "zen", a - 60, a + 60);
@@ -1019,9 +1006,9 @@ mod tests {
     #[test]
     fn website_patterns_exclude_hours_without_domain_capture() {
         let (_dir, mut storage) = fixture();
-        let end = NaiveDate::from_ymd_opt(2026, 8, 31).unwrap();
+        let end = Date::new(2026, 8, 31).unwrap();
         for week in (1..=8).rev() {
-            let a = midnight(end - Duration::weeks(week)).unwrap() + 10 * 3600;
+            let a = midnight(end - jiff::Span::new().weeks(week)).unwrap() + 10 * 3600;
             let run = storage.start_daemon_run(a).unwrap();
             focus(&storage, "zen", a, a + 3600);
             if week <= 3 {
@@ -1041,7 +1028,7 @@ mod tests {
             &Config::default(),
             &mut SteamResolver::default(),
             midnight(end).unwrap(),
-            midnight(end + Duration::days(1)).unwrap(),
+            midnight(end + jiff::Span::new().days(1)).unwrap(),
             end,
             Some(("domain", "example.com")),
         )
@@ -1054,7 +1041,7 @@ mod tests {
             &Config::default(),
             &mut SteamResolver::default(),
             midnight(end).unwrap(),
-            midnight(end + Duration::days(1)).unwrap(),
+            midnight(end + jiff::Span::new().days(1)).unwrap(),
             end,
             None,
         )
@@ -1206,9 +1193,9 @@ mod tests {
     #[test]
     fn routines_include_early_morning_and_exclude_unknown_weeks() {
         let (_dir, mut storage) = fixture();
-        let end = NaiveDate::from_ymd_opt(2026, 8, 31).unwrap();
+        let end = Date::new(2026, 8, 31).unwrap();
         for weeks in 1..=4 {
-            let date = end - Duration::weeks(weeks);
+            let date = end - jiff::Span::new().weeks(weeks);
             let a = midnight(date).unwrap() + 2 * 3600;
             let run = storage.start_daemon_run(a).unwrap();
             focus(&storage, "editor", a, a + 1800);
@@ -1219,7 +1206,7 @@ mod tests {
             &Config::default(),
             &mut SteamResolver::default(),
             midnight(end).unwrap(),
-            midnight(end + Duration::days(1)).unwrap(),
+            midnight(end + jiff::Span::new().days(1)).unwrap(),
             end,
             None,
         )
@@ -1236,9 +1223,9 @@ mod tests {
     #[test]
     fn observed_zero_use_weeks_lower_recurrence_and_future_data_is_excluded() {
         let (_dir, mut storage) = fixture();
-        let end = NaiveDate::from_ymd_opt(2026, 8, 31).unwrap();
+        let end = Date::new(2026, 8, 31).unwrap();
         for weeks in (1..=8).rev() {
-            let a = midnight(end - Duration::weeks(weeks)).unwrap() + 10 * 3600;
+            let a = midnight(end - jiff::Span::new().weeks(weeks)).unwrap() + 10 * 3600;
             let run = storage.start_daemon_run(a).unwrap();
             if weeks <= 3 {
                 focus(&storage, "editor", a, a + 1800);
@@ -1248,15 +1235,15 @@ mod tests {
         focus(
             &storage,
             "future",
-            midnight(end + Duration::days(7)).unwrap(),
-            midnight(end + Duration::days(7)).unwrap() + 1800,
+            midnight(end + jiff::Span::new().days(7)).unwrap(),
+            midnight(end + jiff::Span::new().days(7)).unwrap() + 1800,
         );
         let result = analyze(
             &storage,
             &Config::default(),
             &mut SteamResolver::default(),
             midnight(end).unwrap(),
-            midnight(end + Duration::days(1)).unwrap(),
+            midnight(end + jiff::Span::new().days(1)).unwrap(),
             end,
             None,
         )
@@ -1267,9 +1254,9 @@ mod tests {
     #[test]
     fn same_time_baseline_ignores_afternoon_usage() {
         let (_dir, mut storage) = fixture();
-        let date = NaiveDate::from_ymd_opt(2026, 8, 31).unwrap();
+        let date = Date::new(2026, 8, 31).unwrap();
         for week in (0..=4).rev() {
-            let a = midnight(date - Duration::weeks(week)).unwrap();
+            let a = midnight(date - jiff::Span::new().weeks(week)).unwrap();
             let run = storage.start_daemon_run(a).unwrap();
             focus(&storage, "editor", a + 9 * 3600, a + 10 * 3600);
             if week > 0 {
@@ -1288,7 +1275,7 @@ mod tests {
     #[test]
     fn selected_activity_stats_reconcile_across_midnight_and_pause() {
         let (_dir, mut storage) = fixture();
-        let date = NaiveDate::from_ymd_opt(2026, 8, 31).unwrap();
+        let date = Date::new(2026, 8, 31).unwrap();
         let a = midnight(date).unwrap();
         let run = storage.start_daemon_run(a - 3600).unwrap();
         focus(&storage, "editor", a - 60, a + 60);
@@ -1358,9 +1345,9 @@ mod tests {
     #[test]
     fn lifetime_portrait_retains_old_days_and_selected_activity() {
         let (_dir, storage) = fixture();
-        let today = crate::clock::local_now().date_naive();
-        let old_date = today - Duration::days(400);
-        let recent_date = today - Duration::days(1);
+        let today = crate::clock::local_now().date();
+        let old_date = today - jiff::Span::new().days(400);
+        let recent_date = today - jiff::Span::new().days(1);
         let old = midnight(old_date).unwrap() + 3600;
         let recent = midnight(recent_date).unwrap() + 3600;
         focus(&storage, "editor", old, old + 1800);

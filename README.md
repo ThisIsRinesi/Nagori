@@ -2,9 +2,9 @@
 
 Nagori is a private time capsule for ordinary days on your computer. A minute in a browser, a long stretch in a game, the editor you kept coming back to. Your history stays on your machine.
 
-[![Watch Nagori move between Replay, Connections, Mosaic, Night Sky and Bloom](docs/media/nagori-preview.webp)](https://github.com/ThisIsRinesi/Nagori/releases/download/v0.5.3/nagori.mp4)
+[![Watch Nagori move between Replay, Connections, Mosaic, Night Sky and Bloom](docs/media/nagori-preview.webp)](https://github.com/ThisIsRinesi/Nagori/releases/download/v0.5.4/nagori.mp4)
 
-[Watch the 27-second trailer with sound](https://github.com/ThisIsRinesi/Nagori/releases/download/v0.5.3/nagori.mp4) · [Silent MP4](https://github.com/ThisIsRinesi/Nagori/releases/download/v0.5.3/nagori-silent.mp4)
+[Watch the 27-second trailer with sound](https://github.com/ThisIsRinesi/Nagori/releases/download/v0.5.4/nagori.mp4) · [Silent MP4](https://github.com/ThisIsRinesi/Nagori/releases/download/v0.5.4/nagori-silent.mp4)
 
 ## One day, six views
 
@@ -20,7 +20,11 @@ The trailer and screenshots use fictional activity. Click a screenshot to see th
 
 The shelf below each graph shows nearby recorded days, weeks, months or years. Choose a miniature to revisit that period in the same view. Use the clock beside the period menu or press **T** to open the timeline and drag to seek. Press **T** again to return to the shelf.
 
-Press **M** or **7** for **Memories**. Revisit an old favorite, a pair of apps you kept switching between or a moment from a year ago. Follow the lights, hover a day to find it in the artwork, then press **Enter** to replay the visit. **Alt+Up** takes you back to your place.
+Press **M** or **7** for **Memories**. Revisit your first recorded visit to an app, find your longest evening or compare your first four weeks with the latest four. Follow the lights, hover a day to find it in the artwork, then press **Enter** to replay the visit. **Alt+Up** takes you back to your place.
+
+Press **Ctrl+E** to save a [five-second animated keepsake](docs/USAGE.md#save-a-keepsake) of a memory’s day or a whole period. Choose Vinyl, Bloom or Stained Glass. App names, sites and dates stay out of the artwork.
+
+If your desktop follows the mouse, turn on **Settings → General → History → Smooth brief switches** to count visits under three seconds toward the previous app. Switch it off to see the original visits again.
 
 Click the date or press **Ctrl+G** to browse a month of miniature rings. Search for an app, choose **Surprise me** to revisit a recorded day, or drag the date left and right to move through time. Pause Replay and switch to Bloom to see the same moment in petals.
 
@@ -32,8 +36,8 @@ Recording needs Hyprland, `hyprctl`, systemd user services and `loginctl`. Insta
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xzf nagori-0.5.3-linux-x86_64.tar.gz
-cd nagori-0.5.3-linux-x86_64
+tar -xzf nagori-0.5.4-linux-x86_64.tar.gz
+cd nagori-0.5.4-linux-x86_64
 ./install.sh
 ```
 

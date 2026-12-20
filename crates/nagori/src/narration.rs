@@ -396,7 +396,7 @@ pub fn eligible(store: &Path) -> bool {
         s["narration_eligible"] == true
             && s["updated_at"]
                 .as_i64()
-                .is_some_and(|t| (0..=90).contains(&(chrono::Utc::now().timestamp() - t)))
+                .is_some_and(|t| (0..=90).contains(&(jiff::Timestamp::now().as_second() - t)))
     });
     let owner_live = status.as_ref().is_some_and(|s| {
         let pid = s["owner_pid"].as_u64();

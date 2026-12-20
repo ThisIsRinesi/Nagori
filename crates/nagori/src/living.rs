@@ -2,7 +2,7 @@
 //! separately selected repository is writable. No scheduling or AI narration.
 use crate::{discovery::*, explore};
 use anyhow::{Result, ensure};
-use chrono::{Datelike, Duration, NaiveDate};
+use jiff::civil::Date;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
@@ -22,15 +22,15 @@ pub fn validate_source(source: &str) -> Result<()> {
     );
     Ok(())
 }
-pub fn window(through: &str) -> Result<(NaiveDate, NaiveDate)> {
-    let date = NaiveDate::parse_from_str(through, "%Y-%m-%d")?;
+pub fn window(through: &str) -> Result<(Date, Date)> {
+    let date = Date::strptime("%Y-%m-%d", through)?;
     ensure!(
-        date.to_string() == through && date < crate::clock::local_now().date_naive(),
+        date.to_string() == through && date < crate::clock::local_now().date(),
         "use a completed ISO date"
     );
     // Last completed Sunday at or before the requested cutoff.
-    let end = date - Duration::days(i64::from(date.weekday().num_days_from_sunday()));
-    Ok((end - Duration::days(27), end))
+    let end = date - jiff::Span::new().days(i64::from(date.weekday().to_sunday_zero_offset()));
+    Ok((end - jiff::Span::new().days(27), end))
 }
 #[derive(Debug, Clone)]
 pub(crate) struct Sample {
@@ -575,11 +575,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config::default();
         let mut activity = Storage::open(Some(&dir.path().join("activity.db")), &cfg).unwrap();
-        let from = NaiveDate::from_ymd_opt(2026, 3, 2).unwrap();
+        let from = Date::new(2026, 3, 2).unwrap();
         for n in 0..28 {
-            let day = from + Duration::days(n);
+            let day = from + jiff::Span::new().days(n);
             let a = crate::activity::midnight(day).unwrap();
-            let end = crate::activity::midnight(day.succ_opt().unwrap()).unwrap();
+            let end = crate::activity::midnight(day.tomorrow().ok().unwrap()).unwrap();
             let run = activity.start_daemon_run(a).unwrap();
             activity.finish_daemon_run(run.run_id, end).unwrap();
             let seconds = if n < 14 { 1000 } else { 6000 };
@@ -599,7 +599,7 @@ mod tests {
             &mut SteamResolver::default(),
             &explore::DailyArgs {
                 from: from.to_string(),
-                through: (from + Duration::days(27)).to_string(),
+                through: (from + jiff::Span::new().days(27)).to_string(),
                 format: explore::JsonFormat::Json,
                 include_current: false,
                 method_version: 1,

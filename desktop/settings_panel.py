@@ -403,6 +403,10 @@ class SettingsPanel(QWidget):
         self.present.setToolTip("Toggle presentation mode    Ctrl+Shift+P")
         setting("Presentation mode", "Hide names, sites and dates · Ctrl+Shift+P", self.present)
         section("HISTORY")
+        self.smoothing = Switch("Smooth brief switches", w, self.smoothing_changed)
+        hint = "Count visits under 3 seconds toward the previous app. Recordings stay unchanged."
+        self.smoothing.setAccessibleDescription(hint)
+        setting("Smooth brief switches", hint, self.smoothing)
         self.sites = Switch("Show Zen as websites", w, self.sites_changed)
         self.site_text = setting("Show Zen as websites", "", self.sites)
         self.manage = button("Manage  ›", lambda: self.select(1))
@@ -507,6 +511,7 @@ class SettingsPanel(QWidget):
             12, 500, True,
         ))
         box.addStretch()
+        self.candidate = False
         self.installed = None
         self.network = None
         self.version_reader = QProcess(self)
@@ -516,7 +521,10 @@ class SettingsPanel(QWidget):
     def read_version(self, *_):
         output = bytes(self.version_reader.readAllStandardOutput()).decode(errors="replace").strip()
         number = output.removeprefix("nagori ")
-        self.installed = release_version(number)
+        # Accept our local candidate suffix while keeping GitHub checks stable-only.
+        version, sep, rc = number.partition("-rc.")
+        self.installed = release_version(version) if not sep or re.fullmatch(r"[1-9][0-9]{0,7}", rc) else None
+        self.candidate = bool(sep and self.installed)
         self.version.setText("Nagori  " + number if self.installed else "Nagori · Version unavailable")
 
     def check_updates(self):
@@ -550,7 +558,7 @@ class SettingsPanel(QWidget):
         number = ".".join(map(str, latest))
         if not self.installed:
             message = f"Latest release · {number}"
-        elif self.installed < latest:
+        elif self.installed < latest or (self.installed == latest and self.candidate):
             message = f"Nagori {number} is available."
         elif self.installed == latest:
             message = "You’re up to date."
@@ -588,6 +596,7 @@ class SettingsPanel(QWidget):
             if not self.motion.isEnabled()
             else "Stop autoplay and transitions"
         )
+        self.smoothing.setChecked(w.smooth_switches)
         self.sites.setEnabled(not w.group_zen)
         self.sites.setChecked(w.zen_sites)
         state = w.history.zen_sites if w.history and w.zen_sites else None
@@ -625,7 +634,7 @@ class SettingsPanel(QWidget):
                 self.place(float(self.opened))
                 self.settled()
             self.cross.finish()
-            for switch in (self.sites, self.colors, self.motion):
+            for switch in (self.smoothing, self.sites, self.colors, self.motion):
                 switch.animate(switch.isChecked())
 
     def start_menu(self):
@@ -668,6 +677,10 @@ class SettingsPanel(QWidget):
 
     def motion_changed(self, checked):
         self.owner.change_motion(checked)
+        self.sync()
+
+    def smoothing_changed(self, checked):
+        self.owner.toggle_smoothing(checked)
         self.sync()
 
     def sites_changed(self, checked):

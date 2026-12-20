@@ -79,7 +79,7 @@ pub(super) fn migrate_initial(conn: &mut Connection, sql: &str) -> Result<()> {
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.execute(
         "INSERT INTO discovery_schema_migrations VALUES(?1,?2)",
-        (SCHEMA_VERSION, chrono::Utc::now().timestamp()),
+        (SCHEMA_VERSION, jiff::Timestamp::now().as_second()),
     )?;
     tx.commit()?;
     Ok(())

@@ -36,6 +36,7 @@ PAYLOAD = (
     "desktop/history.py",
     "desktop/keepsake.py",
     "desktop/memories.py",
+    "desktop/postcard.py",
     "desktop/calendar_view.py",
     "desktop/preferences.py",
     "desktop/reports.py",
