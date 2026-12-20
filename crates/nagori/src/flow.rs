@@ -372,7 +372,6 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let db = dir.path().join("history.db");
         let path = dir.path().join("config.toml");
-        let config = Config::default();
         let date = clock::local_now().date_naive() - Days::new(2);
         let start = activity::midnight(date)?;
         let revision = crate::settings::read(&path)?["revision"].clone();
@@ -406,11 +405,22 @@ mod tests {
         assert!(picker["apps"]["zen"].is_string());
         assert!(!picker.to_string().contains("secret.example"));
         assert!(crate::settings::update(&path, &patch.to_string()).is_err());
-        let restore = serde_json::json!({"revision":saved["revision"],"hidden_apps":[]});
+        let restore = serde_json::json!({"revision":saved["revision"],"hidden_apps":[],
+            "app_aliases":{"zen":"Research","a":"Research"}});
+
         crate::settings::update(&path, &restore.to_string())?;
         let restored = Config::load(Some(&path))?;
         let reader = Storage::open_read_only(Some(&db), &restored)?;
-        let visible = report(&reader, &config, date, date)?;
+        let visible = report(&reader, &restored, date, date)?;
+        assert_eq!(
+            visible
+                .apps
+                .iter()
+                .filter(|app| app.label == "Research")
+                .count(),
+            2
+        );
+        assert_ne!(visible.apps[0].key, visible.apps[1].key);
         assert!(!visible.filtered);
         assert_eq!(visible.apps.len(), 3);
         assert_eq!(visible.switches.len(), 2);

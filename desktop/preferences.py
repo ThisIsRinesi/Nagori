@@ -5,6 +5,8 @@ import os
 from tempfile import NamedTemporaryFile
 from PySide6.QtCore import QLockFile
 
+from history import PERIODS
+
 
 MOSAIC_STYLES = ("Tiles", "Stained Glass")
 
@@ -17,6 +19,8 @@ class Preferences:
     def valid(self, key, value):
         if key == "mosaic_style":
             return value in MOSAIC_STYLES
+        if key == "start_period":
+            return isinstance(value, str) and value in PERIODS
         if key == "start_view":
             return isinstance(value, str) and (not value or value in self.views)
         if key == "view":

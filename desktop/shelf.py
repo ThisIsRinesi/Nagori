@@ -1,6 +1,5 @@
 """Small, selectable editions of the current view for nearby recorded periods."""
 
-from dataclasses import replace
 from itertools import accumulate
 from math import sqrt, tau
 from random import Random
@@ -10,12 +9,13 @@ from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QAbstractButton, QWidget
 
 import glass
-from botany import blade, stem
-from connections import layout, arc, polar
+from bloom import flowers_for, layout as flower_layout
+from botany import stem
+from connections import layout, draw_ring, polar
 from history import AppColors, date_label, duration, period
 from motion import Changeover, HOVER_MS, tween
 from record import artwork, draw_record, circle
-from replay import tracks
+from replay import moments, tracks
 from sky import flare
 from theme import alpha, font, glow, ink, MONO
 from views import split_tiles
@@ -33,7 +33,7 @@ def compact_label(first, last, narrow):
     return f"{first:%b %-d} – {last:%b %-d}"
 
 
-def mosaic(p, groups, style):
+def mosaic(p, h, groups, style):
     box = QRectF(12, 12, 156, 156)
     if style == "Tiles":
         p.setPen(Qt.PenStyle.NoPen)
@@ -42,14 +42,9 @@ def mosaic(p, groups, style):
                 p.setBrush(QColor(app.tint))
                 p.drawRoundedRect(rect.adjusted(1.5, 1.5, -1.5, -1.5), 7, 7)
         return
-    # At shelf size, coalesce consecutive intervals into a few visible facets.
-    panes = []
-    for app in groups:
-        step = max(1, (len(app.amounts) + 9) // 10)
-        amounts = [sum(app.amounts[i:i + step]) for i in range(0, len(app.amounts), step)]
-        panes.append(replace(app, amounts=amounts))
     size = QSize(200, 200)
-    image = glass.window(size, 1, glass.regions(panes, size), panes)
+    regions = glass.regions(groups, size, h.bins[0]["start"], preview=True)
+    image = glass.window(size, 1, regions, groups)
     clip = QPainterPath()
     clip.addRoundedRect(box, 15, 15)
     p.setClipPath(clip)
@@ -72,38 +67,33 @@ def constellation(p, h, groups):
 
 
 def bouquet(p, h, groups):
-    flowers = groups[:5]
-    for i, app in enumerate(flowers):
-        x = (0, -45, 46, -29, 28)[i]
-        center = QPointF(90 + x, (47, 80, 85, 111, 120)[i])
-        radius = 20 + 22 * sqrt(app.seconds / h.total)
-        stem(p, QPointF(90, 172), center, radius, app.tint, i, 1)
+    flowers = flowers_for(h, groups, moments(h, None, groups))
+    for f, (center, radius) in zip(flowers, flower_layout(176, 168, flowers)):
+        f.center = center + QPointF(2, 4)
+        f.radius = radius
+        root = QPointF(90 + (f.center.x() - 90) * 0.19, 176)
+        stem(p, root, f.center, radius, f.app.tint, f.phase, 1)
+    for f in reversed(flowers):
         p.save()
-        p.translate(center)
-        count = 6 + round(12 * app.seconds / h.total)
-        for _ in range(count):
-            p.rotate(360 / count)
-            blade(p, radius, radius * 0.33, 0.2, app.tint, fine=False)
-        circle(p, QPointF(), radius * 0.19, QColor("#ffdb87"))
+        p.translate(f.center)
+        # Sampling every nth visit can collapse a spiral into a single ray.
+        # Keep the outermost real petal in each angular slice instead.
+        petals = {}
+        for i, (angle, extent, _, _) in enumerate(f.spec):
+            sector = int(angle % tau * 32 / tau) if len(f.spec) > 32 else i
+            if sector not in petals or extent > f.spec[petals[sector]][1]:
+                petals[sector] = i
+        for i in sorted(petals.values()):
+            f.petal(p, i, 1, miniature=True)
+        circle(p, QPointF(), f.radius * 0.15, QColor("#ffdb87"))
         p.restore()
 
 
-def chords(p, h, groups):
-    center = QPointF(90, 90)
-    angles = layout(groups)
-    ends = {i: center + polar(65, (a + b) / 2) for i, (a, b) in angles.items()}
-    routes = h.routes(groups)
-    peak = max(routes.values(), default=1)
-    for app in groups:
-        i = app.index
-        for (src, dst), count in routes.items():
-            if src == i and src != dst:
-                path = QPainterPath(ends[src])
-                path.quadTo(center, ends[dst])
-                p.setPen(QPen(alpha(app.tint, 160), 2 + 14 * count / peak))
-                p.drawPath(path)
-        p.setPen(QPen(QColor(app.tint), 14))
-        p.drawPath(arc(center, 76, *angles[i]))
+def chords(p, h, groups, picked):
+    draw_ring(
+        p, QPointF(90, 90), 74, layout(groups), {a.index: a for a in groups},
+        h.routes(groups), active=picked.index if picked else None, miniature=True,
+    )
 
 
 def rhythm(p, groups):
@@ -122,13 +112,13 @@ def rhythm(p, groups):
                 p.drawRoundedRect(QRectF(10 + j * dx, y - height / 2, dx - 1, height), 2, 2)
 
 
-def miniature(h, view, style):
+def miniature(h, view, style, picked=None):
     pic = QPixmap(180, 180)
     pic.fill(Qt.GlobalColor.transparent)
     p = QPainter(pic)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-    groups = h.groups(None)
+    groups = h.groups(picked)
     try:
         if view == "Replay":
             queue = tracks(h, None)
@@ -136,13 +126,13 @@ def miniature(h, view, style):
             disc = artwork(154, 1, queue, [n / edges[-1] for n in edges])
             draw_record(p, QPointF(88, 90), 77, disc, 35, 1, groups[0].tint, 21, None)
         elif view == "Mosaic":
-            mosaic(p, groups, style)
+            mosaic(p, h, groups, style)
         elif view == "Night Sky":
             constellation(p, h, groups)
         elif view == "Bloom":
             bouquet(p, h, groups)
         elif view == "Connections":
-            chords(p, h, groups)
+            chords(p, h, groups, picked)
         elif view == "Rhythm":
             rhythm(p, groups)
     finally:
@@ -271,7 +261,7 @@ class Shelf(QWidget):
         self.settle()
         self.items = {}
         self.pictures = {}
-        self.kind = None
+        self.kind = self.focus = None
         for b in self.buttons:
             b.clear()
 
@@ -293,6 +283,11 @@ class Shelf(QWidget):
         if not self.items or self.isHidden():
             return
         kind = (w.view, w.mosaic_style, ink.current)
+        # A selection can promote a small app out of Others in the live ring.
+        focus = w.picked.index if w.view == "Connections" and w.picked else None
+        if focus != self.focus:
+            self.pictures.pop(0, None)
+            self.focus = focus
         animate = self.isVisible() and not w.reduced and self.kind != kind
         if animate:
             self.change.capture()
@@ -323,7 +318,8 @@ class Shelf(QWidget):
                     colors = AppColors()
                     colors.slots = w.colors.slots.copy()
                     colors.apply(h)
-                self.pictures[delta] = miniature(h, w.view, w.mosaic_style)
+                picked = h.by_id.get(self.focus) if not delta else None
+                self.pictures[delta] = miniature(h, w.view, w.mosaic_style, picked)
             button = self.buttons[i]
             button.setGeometry(start + i * width, 0, width, self.height())
             button.set_period(delta, h, self.pictures[delta])

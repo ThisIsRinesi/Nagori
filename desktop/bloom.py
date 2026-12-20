@@ -2,7 +2,7 @@
 
 from bisect import bisect_right
 from collections import defaultdict
-from math import sin, cos, sqrt
+from math import sin, cos, sqrt, hypot
 from random import Random
 from time import monotonic
 
@@ -18,8 +18,18 @@ from transport import Transport
 from views import Diagram
 
 
-def layout(w, h, n):
-    """Flower centres in screen order, with a taller middle stem."""
+def flowers_for(history, apps, events):
+    ids = defaultdict(list)
+    visible = {a.index for a in apps}
+    for i, event in enumerate(events):
+        key = event.app.index
+        ids[key if key in visible else -1].append(i)
+    return [Flower(a, ids[a.index], events, history.bins[0]["start"]) for a in apps]
+
+
+def layout(w, h, flowers):
+    """Fit the same bouquet to a full view or the shelf."""
+    n = len(flowers)
     if n == 1:
         places = [(0.50, 0.41, 0.38)]
     elif n == 2:
@@ -54,21 +64,53 @@ def layout(w, h, n):
         places = [(0.49, 0.324, 0.302), (0.78, 0.55, 0.236), (0.209, 0.582, 0.233)]
     if w / h > 2.65:
         places = [(x, y, min(0.305, r * 1.18)) for x, y, r in places]
-    points = [QPointF(x * w, y * h) for x, y, _ in places[:n]]
+    # Lean the whole spray with the lead flower. Earlier activity pulls a
+    # flower left, later activity right. Long stays carry more visual weight.
+    lean = sin(flowers[0].phase)
+    if n >= 3:
+        # Let a pronounced lean carry the largest head to a side stem.
+        # Exchange the anchors, keeping each flower's own size.
+        side = 1 if lean > 0.55 else 2 if lean < -0.55 else 0
+        a, b = places[0], places[side]
+        places[0], places[side] = (*b[:2], a[2]), (*a[:2], b[2])
+    largest = max(f.app.seconds for f in flowers)
+    points, radii = [], []
+    for f, (x, y, r) in zip(flowers, places):
+        if cos(flowers[0].phase) < 0:
+            x = 1 - x
+        x += lean * (0.6 - y) * 0.36 + (f.app.midpoint - 0.5) * 0.25
+        y += (x - 0.5) * lean * 0.38 + cos(f.phase) * 0.10
+        weight = (f.app.seconds / largest) ** 0.35
+        points.append(QPointF(x * w, y * h))
+        radii.append(r * h * (0.62 + 0.46 * weight))
+
+    # Separate neighbours before shrinking the heads. Move the smaller
+    # flower farther and keep room for the stems below the bouquet.
+    for _ in range(6):
+        for j, point in enumerate(points):
+            for k in range(j):
+                d = point - points[k]
+                distance = hypot(d.x(), d.y())
+                span = radii[j] + radii[k]
+                if distance < span:
+                    shift = d / distance if distance else QPointF(1, 0)
+                    shift *= span - distance
+                    point += shift * (radii[k] / span)
+                    points[k] -= shift * (radii[j] / span)
+        for point, r in zip(points, radii):
+            pad = min(w * 0.21, r * 0.94)
+            point.setX(max(pad, min(w - pad, point.x())))
+            point.setY(max(r * 0.94, min(h * 0.80, h - r, point.y())))
+
     for j, point in enumerate(points):
         x, y = point.x(), point.y()
-        r = places[j][2] * h
-        r = min(r, x * 0.97, (w - x) * 0.97, y * 0.98)
+        radius = min(radii[j], x, w - x, y, h - y)
         for k, other in enumerate(points):
             if k != j:
-                ratio = places[j][2] / (places[j][2] + places[k][2])
-                r = min(
-                    r,
-                    QPointF.dotProduct(point - other, point - other) ** 0.5
-                    * ratio
-                    * 1.12,
-                )
-        yield point, r
+                d = point - other
+                ratio = radii[j] / (radii[j] + radii[k])
+                radius = min(radius, hypot(d.x(), d.y()) * ratio * 1.04)
+        yield point, radius
 
 
 class Bloom(Diagram):
@@ -109,16 +151,14 @@ class Bloom(Diagram):
         self.seek_mark = None
         self.bin_starts = [b["start"] for b in h.bins]
         self.marks = []
-        ids = defaultdict(list)
-        for i, t in enumerate(self.events):
-            ids[t.app.index if t.app.index in self.by_id else -1].append(i)
+        for t in self.events:
             b = h.bins[t.index]
             fraction = (
                 (t.start - b["start"]) / (b["end"] - b["start"]) if h.visits else 0.5
             )
             self.marks.append(t.index - h.low + fraction)
         seed = h.bins[0]["start"]
-        self.flowers = [Flower(a, ids[a.index], self.events, seed) for a in apps]
+        self.flowers = flowers_for(h, apps, self.events)
         rng = Random(seed)
         self.motes = [(rng.random(), rng.random(), rng.random() * 6) for _ in range(76)]
         self.size_key = None
@@ -325,7 +365,7 @@ class Bloom(Diagram):
         w, h = key[:2]
         self.art = QRectF(0, 0, w, h - 54)
         for flower, (center, r) in zip(
-            self.flowers, layout(w, h - 54, len(self.flowers))
+            self.flowers, layout(w, h - 54, self.flowers)
         ):
             if self.settled.isActive() and flower.paths:
                 flower.center = center

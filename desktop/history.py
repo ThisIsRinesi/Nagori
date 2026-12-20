@@ -47,6 +47,13 @@ class App:
     tint: str
 
     @property
+    def midpoint(self):
+        """Time-weighted centre of activity within this report, from 0 to 1."""
+        return sum((i + 0.5) * n for i, n in enumerate(self.amounts)) / (
+            self.seconds * len(self.amounts)
+        )
+
+    @property
     def domain(self):
         return (
             self.key.removeprefix("zen-site:")

@@ -4,6 +4,7 @@ from bisect import bisect_left
 from itertools import accumulate
 from math import atan2, cos, sin, pi, sqrt
 from random import Random
+from zlib import crc32
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
@@ -67,9 +68,9 @@ def partition(edges, boundary, seed=130, *, panels=False):
             # Keep the large divisions close to a treemap. Taper the slant
             # at small shares so a sliver does not turn into a long spike.
             fraction = (edges[cut] - edges[first]) / (edges[end] - edges[first])
-            tilt = min(0.25, 0.8 * min(fraction, 1 - fraction))
-            axis = 0 if xx >= yy else pi / 2
-            angle = axis + tilt * rng.choice((-1, 1)) * rng.uniform(0.55, 1)
+            tilt = min(0.55, 1.5 * min(fraction, 1 - fraction))
+            axis = atan2(2 * xy, xx - yy) / 2
+            angle = axis + tilt * rng.choice((-1, 1)) * rng.uniform(0.38, 1)
         else:
             angle = atan2(2 * xy, xx - yy) / 2 + rng.uniform(-0.53, 0.53)
         dx, dy = cos(angle), sin(angle)
@@ -155,13 +156,19 @@ class Pane:
 class Region(Pane):
     """One selectable application. Each piece of glass is one active interval."""
 
-    def __init__(self, poly, app):
+    def __init__(self, poly, app, seed, preview):
         super().__init__(poly)
         self.label = self.label_box()
         self.type_size = round(0.16 * sqrt(area(poly)))
-        active = {i: amount for i, amount in enumerate(app.amounts) if amount}
+        self.seed = seed ^ crc32(app.key.encode())
+        amounts = app.amounts
+        if preview:
+            # Merge fine facets only after determining the full-size leading.
+            step = max(1, (len(amounts) + 9) // 10)
+            amounts = [sum(amounts[i:i + step]) for i in range(0, len(amounts), step)]
+        active = {i: amount for i, amount in enumerate(amounts) if amount}
         edges = list(accumulate(active.values(), initial=0))
-        pieces = partition(edges, poly, 51 + app.index)
+        pieces = partition(edges, poly, self.seed)
         self.pieces = {i: Pane(piece) for i, piece in zip(active, pieces)}
 
     def band(self, sx, sy, steps):
@@ -199,14 +206,17 @@ class Region(Pane):
         return box.adjusted(5, 4, -5, -4)
 
 
-def regions(groups, size):
-    w, h = size.width(), size.height()
-    boundary = [(0, 0), (w, 0), (w, h), (0, h)]
-    edges = list(accumulate((app.seconds for app in groups), initial=0))
-    return {
-        app.index: Region(poly, app)
-        for app, poly in zip(groups, partition(edges, boundary, panels=True))
-    }
+def regions(groups, size, seed, *, preview=False):
+    # Make the leading once in a common frame so a square shelf edition
+    # and a wide window keep the same neighbours. Time sets the cutting order.
+    ordered = sorted(groups, key=lambda app: app.midpoint)
+    frame = [(0, 0), (3, 0), (3, 2), (0, 2)]
+    edges = list(accumulate((app.seconds for app in ordered), initial=0))
+    regions = {}
+    for app, poly in zip(ordered, partition(edges, frame, seed, panels=True)):
+        scaled = [(x * size.width() / 3, y * size.height() / 2) for x, y in poly]
+        regions[app.index] = Region(scaled, app, seed, preview)
+    return regions
 
 
 def window(size, ratio, regions, groups):
@@ -218,7 +228,7 @@ def window(size, ratio, regions, groups):
     for app in groups:
         region = regions[app.index]
         for i, piece in region.pieces.items():
-            piece.paint(p, app.tint, Random(92 + i))
+            piece.paint(p, app.tint, Random(region.seed + i))
         # Cool shadows and warm transmitted light share one source across
         # all the fragments. Keep the lettering in a quieter pool of color.
         shade = QLinearGradient(region.box.topLeft(), region.box.bottomRight())

@@ -255,7 +255,8 @@ class Window(QWidget):
         self.color_timer.timeout.connect(self.check_palette)
         if self.follow_colors:
             self.color_timer.start()
-        self.lens = args.period
+        self.start_period = saved.get("start_period", "Day")
+        self.lens = args.period or ("Day" if args.date else self.start_period)
         self.anchor = date.today()
         self.offset = (args.date - self.anchor).days if args.date else 0
         self.reader = self.history = self.picked = None
@@ -1240,7 +1241,7 @@ class Window(QWidget):
                     self.album.hide()
                     self.album.clear()
                     self.notice.setText(
-                        "No visible visits this year. Check App visibility in Settings."
+                        "No visible visits this year. Check Settings → Apps."
                         if filtered
                         else "No recorded visits in this year. Choose another date to explore."
                     )
@@ -1275,7 +1276,7 @@ class Window(QWidget):
             self.picked = None
             if filtered and data.observed:
                 self.notice.setText(
-                    "No visible focus in this period. Check App visibility in Settings."
+                    "No visible focus in this period. Check Settings → Apps."
                 )
             elif self.offset == 0 and data.tracker == "reporting":
                 self.notice.setText(
@@ -1554,7 +1555,7 @@ def arguments():
         default=Path(os.getenv("XDG_CONFIG_HOME") or home / ".config")
         / "nagori/config.toml",
     )
-    parser.add_argument("--period", type=str.title, choices=PERIODS, default="Day")
+    parser.add_argument("--period", type=str.title, choices=PERIODS)
     parser.add_argument(
         "--view",
         type=lambda name: {
@@ -1604,7 +1605,7 @@ def arguments():
         and args.database == parser.get_default("database")
         else None
     )
-    if args.date and (args.date > date.today() or args.period != "Day"):
+    if args.date and (args.date > date.today() or args.period not in (None, "Day")):
         parser.error("--date requires a day on or before today in the Day view")
     return args
 

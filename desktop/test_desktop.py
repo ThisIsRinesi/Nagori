@@ -10,13 +10,14 @@ from unittest.mock import patch
 
 from PySide6.QtWidgets import QApplication, QWidget
 from PySide6.QtTest import QTest
-from PySide6.QtCore import Qt, QElapsedTimer, QPointF, QRectF, QVariantAnimation
+from PySide6.QtCore import Qt, QElapsedTimer, QPointF, QRectF, QSize, QVariantAnimation
 
 from preferences import Preferences
-from settings_panel import recording_details
+from settings_panel import recording_details, AppRow, release_version
 from history import period, History, AppColors
 from replay import Replay, tracks
-from glass import Pane, area, partition
+from glass import Pane, area, partition, regions
+from shelf import miniature
 from timeline import Times, clock_marks
 from main import Window, TABS, VIEWS
 from connections import ports, layout
@@ -133,6 +134,32 @@ class DesktopTests(TestCase):
         player.resize(336, 390)
         player.grab()
         self.assertLess(player.center.y() + player.r, player.panel.top())
+
+    def test_shelf_bundles_and_period_art(self):
+        def report(at):
+            return self.focus_report(at, [340, 0, 260], [0, 500, 0], [600] * 3)
+
+        h = report(100)
+        h.switches = {(0, 1): 2, (1, 0): 3}
+        # Reversing a handoff does not change its combined arc allocations.
+        ring = miniature(h, "Connections", "Tiles").toImage()
+        h.switches = {(1, 0): 5}
+        self.assertEqual(ring, miniature(h, "Connections", "Tiles").toImage())
+        h.switches = {}
+        self.assertNotEqual(ring, miniature(h, "Connections", "Tiles").toImage())
+        for view in ("Bloom", "Mosaic"):
+            def picture(history):
+                return miniature(history, view, "Stained Glass").toImage()
+
+            self.assertEqual(picture(h), picture(report(100)))
+            self.assertNotEqual(picture(h), picture(report(86500)))
+        full = regions(h.apps, QSize(960, 440), 100)
+        small = regions(h.apps, QSize(200, 200), 100, preview=True)
+        for key, region in full.items():
+            self.assertEqual(len(region.points), len(small[key].points))
+            for a, b in zip(region.points, small[key].points):
+                self.assertAlmostEqual(a.x() / 960, b.x() / 200)
+                self.assertAlmostEqual(a.y() / 440, b.y() / 200)
 
     def test_glass_encodes_app_and_interval_areas(self):
         h = self.focus_report(100, [30, 0, 70], [0, 500, 0], [600, 600, 600])
@@ -1333,6 +1360,89 @@ class DesktopTests(TestCase):
         self.wait_panel(w)
         self.assertEqual(p.saved, set())
         self.assertFalse(p.apply.isEnabled())
+
+    def test_rename_drafts_reset_and_hidden_apps(self):
+        w = self.settings_viewer()
+        w.change_motion(True)
+        p = w.panel
+        p.select(1)
+        item = p.apps.item(0)
+        box = p.apps.visualItemRect(item)
+        at = box.topLeft() + AppRow.rename_rect(box.width()).center().toPoint()
+        QTest.mouseClick(p.apps.viewport(), Qt.MouseButton.LeftButton, pos=at)
+        self.assertTrue(p.name.hasFocus())
+        self.assertFalse(p.pending)
+        QTest.keyClicks(p.name, "Writer")
+        self.assertEqual(item.text(), "Writer")
+        self.assertFalse(p.group.button(2).isEnabled())
+        QTest.keyClick(p.name, Qt.Key.Key_Escape)
+        self.assertEqual(item.text(), "Editor")
+        self.assertFalse(p.dirty())
+        QTest.keyClick(p.apps, Qt.Key.Key_F2)
+        QTest.keyClicks(p.name, "  Studio  ")
+        QTest.keyClick(p.name, Qt.Key.Key_Return)
+        self.assertEqual(item.text(), "Studio")
+        p.dismiss_panel()
+        self.assertTrue(p.opened)
+        p.undo.click()
+        self.assertEqual(item.text(), "Editor")
+        p.begin_name(item)
+        QTest.keyClicks(p.name, "Workshop")
+        p.toggle(item)
+        p.apply.click()
+        self.wait_panel(w)
+        def saved():
+            return json.loads(Path(str(w.args.config) + ".patch").read_text())
+        self.assertEqual(saved(), {
+            "revision": "a", "app_aliases": {"editor": "Workshop"}, "hidden_apps": ["editor"]
+        })
+        self.assertFalse(p.dirty())
+        p.only.click()
+        p.search.setText("Workshop")
+        self.assertFalse(item.isHidden())
+        p.begin_name(item)
+        p.reset_name.click()
+        self.assertEqual(item.text(), "Editor")
+        p.apply.click()
+        self.wait_panel(w)
+        self.assertEqual(saved(), {"revision": "b", "app_aliases": {"editor": None}})
+        self.assertEqual(p.saved, {"editor"})
+        self.assertFalse(p.dirty())
+
+    def test_release_check_is_manual_and_compares_numeric_versions(self):
+        w = self.settings_viewer()
+        p = w.panel
+        w.args.backend.write_text("#!/bin/sh\necho 'nagori 0.5.9'\n")
+        p.select(2)
+        p.version_reader.waitForFinished(1000)
+        self.assertIn("0.5.9", p.version.text())
+        self.assertIsNone(p.network)
+        self.assertIsNone(release_version("v0.5.10-beta"))
+        for payload, expected in [
+            (b'{"tag_name":"v0.5.10"}', "0.5.10 is available"),
+            (b'{"tag_name":"0.5.9"}', "up to date"),
+            (b'{"tag_name":"v0.5.8"}', "newer"),
+            (b'{"tag_name":"v0.6.1","prerelease":true}', "Couldn’t check"),
+            (b'{"message":"Rate limit"}', "Couldn’t check"),
+            (b"", "Couldn’t check"),
+        ]:
+            p.release_result(SimpleNamespace(readAll=lambda: payload, deleteLater=lambda: None))
+            self.assertIn(expected, p.update_text.text())
+            self.assertTrue(p.check_release.isEnabled())
+
+    def test_opening_period_respects_launch_options(self):
+        w = self.settings_viewer()
+        w.panel.choose_period("Month")
+        self.assertEqual(w.preferences.read()["start_period"], "Month")
+        args = w.args
+        w.close()
+        for day, period, expected in [
+            (args.date, None, "Day"), (None, "Week", "Week"), (None, None, "Month")
+        ]:
+            args.date, args.period = day, period
+            window = Window(args)
+            self.assertEqual(window.lens, expected)
+            window.close()
 
     def test_settings_resize_interrupt_and_preferences(self):
         w = self.settings_viewer()

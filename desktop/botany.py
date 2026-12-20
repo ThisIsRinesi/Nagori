@@ -176,7 +176,7 @@ class Flower:
         self.heart(painter)
         painter.end()
 
-    def petal(self, p, j, k):
+    def petal(self, p, j, k, miniature=False):
         angle, extent, width, curl = self.spec[j]
         length = self.radius * extent
         p.save()
@@ -185,11 +185,11 @@ class Flower:
         blade(
             p,
             length * (0.12 + 0.88 * k),
-            length * width * (0.06 + 0.94 * k * k),
+            length * (max(0.18, width) if miniature else width) * (0.06 + 0.94 * k * k),
             curl,
             self.app.tint,
             True,
-            len(self.spec) < 90,
+            not miniature and len(self.spec) < 90,
         )
         p.restore()
 

@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     hash::{Hash, Hasher},
     io::{Read, Write},
@@ -42,7 +43,8 @@ pub fn read(path: &Path) -> Result<Value> {
 pub fn visibility(path: &Path, database: Option<&Path>) -> Result<Value> {
     let text = contents(path)?;
     let config: Config = toml::from_str(&text)?;
-    let mut keys = std::collections::BTreeMap::new();
+    let mut keys = BTreeMap::new();
+    let mut defaults = BTreeMap::new();
     let mut steam = SteamResolver::default();
     let mut status = None;
     if database.is_none_or(Path::exists) {
@@ -54,11 +56,11 @@ pub fn visibility(path: &Path, database: Option<&Path>) -> Result<Value> {
         for raw in stmt.query_map([], |r| r.get::<_, String>(0))? {
             let class = identity::canonical_app_class(&steam.resolve_class(&raw?));
             let key = identity::visibility_key(&class);
-            keys.entry(key.clone()).or_insert_with(|| {
-                config.app_label(&class, || {
-                    identity::display_name(if key == "zen" { &key } else { &class })
-                })
+            let default = defaults.entry(key.clone()).or_insert_with(|| {
+                identity::display_name(if key == "zen" { &key } else { &class })
             });
+            keys.entry(key)
+                .or_insert_with(|| config.app_label(&class, || default.clone()));
         }
     }
     let hidden = config
@@ -68,11 +70,14 @@ pub fn visibility(path: &Path, database: Option<&Path>) -> Result<Value> {
         .map(|name| identity::visibility_key(name))
         .collect::<std::collections::BTreeSet<_>>();
     for key in &hidden {
+        let default = defaults
+            .entry(key.clone())
+            .or_insert_with(|| identity::display_name(key));
         keys.entry(key.clone())
-            .or_insert_with(|| config.app_label(key, || identity::display_name(key)));
+            .or_insert_with(|| config.app_label(key, || default.clone()));
     }
     Ok(
-        json!({"ok": true, "revision":revision(&text),"apps":keys,"hidden_apps":hidden,"status":status}),
+        json!({"ok": true, "revision":revision(&text),"apps":keys,"defaults":defaults,"hidden_apps":hidden,"status":status}),
     )
 }
 
@@ -82,6 +87,8 @@ struct Patch {
     revision: String,
     #[serde(default)]
     hidden_apps: Option<Vec<String>>,
+    #[serde(default)]
+    app_aliases: BTreeMap<String, Option<String>>,
     #[serde(default)]
     narration: Option<crate::narration::NarrationConfig>,
     #[serde(default)]
@@ -118,6 +125,18 @@ pub fn update(path: &Path, input: &str) -> Result<Value> {
             .any(|key| key.trim().is_empty() || key.chars().any(char::is_control))
     {
         bail!("Invalid application class");
+    }
+    for (key, alias) in &patch.app_aliases {
+        if key.trim().is_empty()
+            || key.chars().any(char::is_control)
+            || alias.as_ref().is_some_and(|name| {
+                name.trim().is_empty()
+                    || name.chars().count() > 80
+                    || name.chars().any(char::is_control)
+            })
+        {
+            bail!("Invalid application name");
+        }
     }
     if patch
         .idle_timeout_seconds
@@ -159,7 +178,8 @@ pub fn update(path: &Path, input: &str) -> Result<Value> {
     if revision(&original) != patch.revision {
         bail!("Configuration changed elsewhere. Reload settings and try again.");
     }
-    snapshot(&original)?;
+    let config: Config = toml::from_str(&original)
+        .context("Invalid configuration; fix the TOML before editing settings")?;
     let mut doc = original.parse::<toml_edit::DocumentMut>()?;
     for (table, key, value) in [
         (
@@ -214,6 +234,34 @@ pub fn update(path: &Path, input: &str) -> Result<Value> {
             doc[table][key] = value;
         }
     }
+    for (class, name) in &patch.app_aliases {
+        let key = identity::visibility_key(class);
+        // Keep hand-written categories and comments. Clear any more specific
+        // spelling that would otherwise override the grouped name.
+        for (other, rule) in &config.apps {
+            if rule.alias.is_some()
+                && identity::visibility_key(other) == key
+                && (other != &key || name.is_none())
+            {
+                doc["apps"][other]
+                    .as_table_like_mut()
+                    .context("Invalid app rule")?
+                    .remove("alias");
+            }
+        }
+        if let Some(name) = name {
+            let mut value = toml_edit::value(name.trim());
+            if let Some(old) = doc
+                .get("apps")
+                .and_then(|t| t.get(&key))
+                .and_then(|t| t.get("alias"))
+                .and_then(|a| a.as_value())
+            {
+                *value.as_value_mut().unwrap().decor_mut() = old.decor().clone();
+            }
+            doc["apps"][&key]["alias"] = value;
+        }
+    }
     if let Some(n) = &patch.narration {
         let encoded = toml::to_string(n)?;
         let section = encoded.parse::<toml_edit::DocumentMut>()?;
@@ -231,11 +279,12 @@ pub fn update(path: &Path, input: &str) -> Result<Value> {
     }
     let mut file = options.open(&temporary)?;
     let _temporary_guard = Cleanup(temporary.clone());
-    // Visibility preferences name recorded applications. Older configurations
-    // may have inherited a shared umask, so keep the new list owner-only.
-    if result["values"]["hidden_apps"]
-        .as_array()
-        .is_some_and(Vec::is_empty)
+    // Both settings identify recorded apps. Keep them owner-only even
+    // when the original configuration inherited a shared umask.
+    if patch.app_aliases.is_empty()
+        && result["values"]["hidden_apps"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
         && let Ok(metadata) = fs::metadata(path)
     {
         file.set_permissions(metadata.permissions())?;
@@ -296,6 +345,38 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
     #[test]
+    fn names_and_visibility_share_a_revision_and_preserve_categories() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[apps.Editor]\ncategory = 'work' # keep\nalias = 'Old'\n[apps.terminal]\nalias = 'Shell'\n",
+        )?;
+        let db = dir.path().join("missing.db");
+        let before = visibility(&path, Some(&db))?;
+        let edit = json!({"revision":before["revision"], "hidden_apps":["Editor","org.example.paint"],
+            "app_aliases":{"editor":"  Desk  ", "org.example.paint":"絵", "zen":"Browser"}});
+        update(&path, &edit.to_string())?;
+        assert!(update(&path, &edit.to_string()).is_err());
+        let saved = visibility(&path, Some(&db))?;
+        assert_eq!(saved["apps"]["editor"], "Desk");
+        assert_eq!(saved["apps"]["org.example.paint"], "絵");
+        let text = contents(&path)?;
+        assert!(text.contains("# keep"));
+        let config: Config = toml::from_str(&text)?;
+        assert_eq!(config.app_alias("Editor"), Some("Desk"));
+        assert_eq!(config.app_alias("zen-browser"), Some("Browser"));
+        assert_eq!(config.app_alias("terminal"), Some("Shell"));
+        assert_eq!(config.app_category("Editor"), "work");
+        let reset = json!({"revision":saved["revision"], "app_aliases":{"editor":null}});
+        update(&path, &reset.to_string())?;
+        let after = visibility(&path, Some(&db))?;
+        assert_eq!(after["apps"]["editor"], saved["defaults"]["editor"]);
+        assert_eq!(after["hidden_apps"], saved["hidden_apps"]);
+        Ok(())
+    }
+
+    #[test]
     fn validates_without_writing_or_opening_database() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -303,6 +384,9 @@ mod tests {
         for patch in [
             json!({"revision":rev,"idle_timeout_seconds":0}),
             json!({"revision":rev,"unknown":true}),
+            json!({"revision":rev,"app_aliases":{"editor":" "}}),
+            json!({"revision":rev,"app_aliases":{"editor":"a\nb"}}),
+            json!({"revision":rev,"app_aliases":{"editor":"x".repeat(81)}}),
         ] {
             assert!(update(&path, &patch.to_string()).is_err());
             assert!(!path.exists());

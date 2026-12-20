@@ -244,7 +244,9 @@ class Mosaic(Diagram):
     def arrange_glass(self):
         if self.regions is None:
             self.glass_size = self.size()
-            self.regions = glass.regions(self.groups, self.glass_size)
+            self.regions = glass.regions(
+                self.groups, self.glass_size, self.history.bins[0]["start"]
+            )
         return (self.width() / self.glass_size.width(), self.height() / self.glass_size.height())
 
     def glass_point(self, point):

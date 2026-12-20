@@ -191,6 +191,14 @@ impl Config {
         self.app_rule(app_class)
             .and_then(|rule| rule.alias.as_deref())
             .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                // Settings groups equivalent window classes under one visibility key.
+                self.apps
+                    .get(&crate::identity::visibility_key(app_class))?
+                    .alias
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+            })
     }
 
     pub fn app_label(&self, app_class: &str, fallback: impl FnOnce() -> String) -> String {

@@ -82,6 +82,77 @@ def spaced(entries, low, high, distance):
         yield k, last
 
 
+def draw_ring(p, c, r, angles, by_id, routes, active=None, picked=None, *, miniature=False):
+    """Paint the same arc spans and switch bundles at both sizes."""
+    paths = []
+    for key, (a, b) in angles.items():
+        glow(p, c + polar(r * 0.78, (a + b) / 2), r * 0.69,
+             by_id[key].tint, 56 if key == active else 20)
+    p.setPen(QPen(QColor(ink.line), 1))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(c, r + 12, r + 12)
+    # Marks outside the ring divide the focused total into hundredths.
+    for i in range(0, 100, 5 if miniature else 1):
+        a = tau * (i / 100 - 0.25)
+        p.setPen(QPen(QColor(ink.guide if i % 5 == 0 else ink.line), 1))
+        p.drawLine(
+            c + polar(r + 11, a), c + polar(r + (18 if i % 5 == 0 else 14), a)
+        )
+    pair = picked is not None and active is not None and active != picked
+    spans, edges = ports(angles, routes)
+    inner = r - max(5 if miniature else 7, r * 0.047)
+    # Each bundle follows the pair's allocated portion of the two arcs.
+    for (a, b), count in sorted(edges.items(), key=lambda e: e[1]):
+        hot = (active is None or active in (a, b)) and (
+            not pair or picked in (a, b)
+        )
+        start, end = spans[a, b]
+        far, finish = spans[b, a]
+        lines = max(4, min(110, round((end - start + finish - far) * r * 0.27)))
+        for i in range(lines):
+            u = (i + 0.5) / lines
+            x = polar(inner, start + (end - start) * u)
+            y = polar(inner, far + (finish - far) * u)
+            shape = QPainterPath(c + x)
+            shape.cubicTo(c + x * 0.39, c + y * 0.39, c + y)
+            gradient = QLinearGradient(c + x, c + y)
+            for off, key in [(0, a), (1, b)]:
+                tint = QColor(by_id[key].tint)
+                tint.setAlpha((205 if i % 6 == 0 else 115) if hot else 16)
+                gradient.setColorAt(off, tint)
+            p.setPen(QPen(gradient, 1.05 if hot else 0.72))
+            p.drawPath(shape)
+            if not miniature and hot and i in {lines // 4, lines * 3 // 4}:
+                for origin, dest, reverse in [(a, b, False), (b, a, True)]:
+                    if routes.get((origin, dest)) and (
+                        pair or active is None or active == origin
+                    ):
+                        paths.append(
+                            (
+                                shape,
+                                reverse,
+                                QColor(by_id[origin].tint),
+                                (origin * 0.382 + dest * 0.618 + i * 0.127) % 1.55,
+                            )
+                        )
+    for key, (a, b) in angles.items():
+        color = QColor(by_id[key].tint)
+        if active is not None and active != key:
+            color.setAlpha(150)
+        p.setPen(
+            QPen(
+                color,
+                min(13, max(7 if miniature else 6, r * 0.054)) + (3 if active == key else 0),
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.FlatCap,
+            )
+        )
+        p.drawPath(arc(c, r, a, b))
+        p.setPen(QPen(alpha(ink.text, 104 if key == active else 48), 1))
+        p.drawPath(arc(c, r + min(5, r * 0.018), a, b))
+    return paths
+
+
 class Connections(QWidget):
     pick = Signal(int)
     preview = Signal(object)
@@ -258,84 +329,16 @@ class Connections(QWidget):
             if self.hover is not None
             else (self.picked.index if self.picked else None)
         )
-        for key, (a, b) in self.angles.items():
-            glow(p, c + polar(r * 0.78, (a + b) / 2), r * 0.69,
-                 self.by_id[key].tint, 56 if key == active else 20)
-        p.setPen(QPen(QColor(ink.line), 1))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawEllipse(c, r + 12, r + 12)
-        # Marks outside the ring divide the focused total into hundredths.
-        for i in range(100):
-            a = tau * (i / 100 - 0.25)
-            p.setPen(QPen(QColor(ink.guide if i % 5 == 0 else ink.line), 1))
-            p.drawLine(
-                c + polar(r + 11, a), c + polar(r + (18 if i % 5 == 0 else 14), a)
-            )
-        self.draw_switches(p, c, r, active)
-        for key, (a, b) in self.angles.items():
-            color = QColor(self.by_id[key].tint)
-            if active is not None and active != key:
-                color.setAlpha(150)
-            p.setPen(
-                QPen(
-                    color,
-                    min(13, max(6, r * 0.054)) + (3 if active == key else 0),
-                    Qt.PenStyle.SolidLine,
-                    Qt.PenCapStyle.FlatCap,
-                )
-            )
-            p.drawPath(arc(c, r, a, b))
-            p.setPen(QPen(alpha(ink.text, 104 if key == active else 48), 1))
-            p.drawPath(arc(c, r + min(5, r * 0.018), a, b))
-        self.labels(p, c, r, active)
-        p.end()
-
-    def draw_switches(self, p, c, r, active):
-        spans, edges = ports(self.angles, self.routes)
-        inner = r - max(7, r * 0.047)
-        # Each bundle follows the pair's allocated portion of the two arcs.
-        for (a, b), count in sorted(edges.items(), key=lambda e: e[1]):
-            pair = (
-                self.picked
-                and self.hover is not None
-                and self.hover != self.picked.index
-            )
-            hot = (active is None or active in (a, b)) and (
-                not pair or self.picked.index in (a, b)
-            )
-            start, end = spans[a, b]
-            far, finish = spans[b, a]
-            lines = max(4, min(110, round((end - start + finish - far) * r * 0.27)))
-            for i in range(lines):
-                u = (i + 0.5) / lines
-                x = polar(inner, start + (end - start) * u)
-                y = polar(inner, far + (finish - far) * u)
-                shape = QPainterPath(c + x)
-                shape.cubicTo(c + x * 0.39, c + y * 0.39, c + y)
-                gradient = QLinearGradient(c + x, c + y)
-                for off, key in [(0, a), (1, b)]:
-                    tint = QColor(self.by_id[key].tint)
-                    tint.setAlpha((205 if i % 6 == 0 else 115) if hot else 16)
-                    gradient.setColorAt(off, tint)
-                p.setPen(QPen(gradient, 1.05 if hot else 0.72))
-                p.drawPath(shape)
-                if hot and i in {lines // 4, lines * 3 // 4}:
-                    for origin, dest, reverse in [(a, b, False), (b, a, True)]:
-                        if self.routes.get((origin, dest)) and (
-                            pair or active is None or active == origin
-                        ):
-                            self.paths.append(
-                                (
-                                    shape,
-                                    reverse,
-                                    QColor(self.by_id[origin].tint),
-                                    (origin * 0.382 + dest * 0.618 + i * 0.127) % 1.55,
-                                )
-                            )
-        if not edges:
+        self.paths = draw_ring(
+            p, c, r, self.angles, self.by_id, self.routes, active,
+            self.picked.index if self.picked else None,
+        )
+        if not any(a != b for a, b in self.routes):
             p.setFont(font(13))
             p.setPen(QColor(ink.muted))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No direct switches")
+        self.labels(p, c, r, active)
+        p.end()
 
     def labels(self, p, c, r, active):
         w, h = self.width(), self.height()

@@ -2,9 +2,21 @@
 
 Nagori is a private time capsule for ordinary days on your computer. A minute in a browser, a long stretch in a game, the editor you kept coming back to. Your history stays on your machine.
 
+[![Watch Nagori move between Replay, Connections, Mosaic, Night Sky and Bloom](docs/media/nagori-preview.webp)](https://github.com/ThisIsRinesi/Nagori/releases/download/v0.5.3/nagori.mp4)
+
+[Watch the 27-second trailer with sound](https://github.com/ThisIsRinesi/Nagori/releases/download/v0.5.3/nagori.mp4) · [Silent MP4](https://github.com/ThisIsRinesi/Nagori/releases/download/v0.5.3/nagori-silent.mp4)
+
+## One day, six views
+
 Replay turns a day into a silent vinyl record. The needle lingers where you did. Drag across the grooves to seek, jump to one of the day's longest visits, or roll the die for a random moment.
 
 Press 1–6 to explore the same history in six ways. Connections maps switches, Mosaic compares time shares in **Tiles** or **Stained Glass**, and Rhythm shows when each app was active. In Night Sky, a moving star follows direct switches. Bloom grows a bouquet from your history, one petal per visit. Press **P** to pause Replay, Night Sky or Bloom.
+
+| [Connections](docs/media/connections.png) | [Stained Glass](docs/media/glass.png) | [Bloom](docs/media/bloom.png) |
+| --- | --- | --- |
+| [![Connections showing app switches as curved threads](docs/media/connections.png)](docs/media/connections.png) | [![Mosaic divided into colored panes by focus time](docs/media/glass.png)](docs/media/glass.png) | [![A bouquet with one petal per visit](docs/media/bloom.png)](docs/media/bloom.png) |
+
+The trailer and screenshots use fictional activity. Click a screenshot to see the full window.
 
 The shelf below each graph shows nearby recorded days, weeks, months or years. Choose a miniature to revisit that period in the same view. Use the clock beside the period menu or press **T** to open the timeline and drag to seek. Press **T** again to return to the shelf.
 
@@ -20,8 +32,8 @@ Recording needs Hyprland, `hyprctl`, systemd user services and `loginctl`. Insta
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xzf nagori-0.5.2-linux-x86_64.tar.gz
-cd nagori-0.5.2-linux-x86_64
+tar -xzf nagori-0.5.3-linux-x86_64.tar.gz
+cd nagori-0.5.3-linux-x86_64
 ./install.sh
 ```
 
@@ -50,9 +62,11 @@ Run `./install.sh` to build and install from source or `./nagori` to try the vie
 
 Use `~/.local/bin/nagori-viewer` in place of `./nagori` after installation.
 
-Click the sliders in the upper right or press **Ctrl+,** to open Settings. Pick an opening view or keep **Last used**. In **App visibility**, select any recorded apps you want to hide and click **Apply changes**. Recording continues. Choose **Show all** and apply to bring back the full history. Raw exports still contain hidden apps.
+Click the sliders in the upper right or press **Ctrl+,** to open Settings. Pick an opening view and period. Under **Apps**, choose **Rename** or click the eye to hide an app. Select **Apply changes** to save both together. Recording continues. Choose **Show all** and apply to bring back the full history. Raw exports still contain hidden apps.
 
 Press **Ctrl+Shift+P** before sharing your screen. When the header says **Presenting**, app names, site details, dates and clock times are hidden. Counts, durations and patterns remain visible. Press the shortcut again to exit. Launch with `--presentation` to keep it on until you close the window. For just Zen, `--no-zen-sites` keeps websites grouped for one session.
+
+Open **Settings → About** for your version. **Check for updates** asks GitHub for the latest release only when you click it. Your activity stays local.
 
 Open **Settings → General → Recording** to see the latest collector heartbeat and browser report. **Check again** refreshes their status.
 
